@@ -560,6 +560,21 @@ class MajsoulConnection:
             games.append(self._live_head_to_dict(head))
         return games
 
+    async def fetch_contest_live_games(self, contest_unique_id: int) -> list[dict]:
+        """拉比赛场（大会）里正在进行的对局。
+
+        比赛场的局不在公开观战列表里，只能按大会内部 uid（= 对局 meta 里的 contest_uid）
+        查这个大会自己的观战列表，用它拿真实开局时间。
+        """
+        res = await self.rpc_call(
+            ".lq.Lobby.fetchCustomizedContestGameLiveList",
+            {"unique_id": int(contest_unique_id)},
+        )
+        code = int(getattr(res.error, "code", 0) or 0)
+        if code:
+            raise ValueError(f"fetchCustomizedContestGameLiveList failed: {_error_summary(res.error)}")
+        return [self._live_head_to_dict(head) for head in (getattr(res, "live_list", []) or [])]
+
     async def fetch_live_info(self, game_uuid: str) -> dict:
         """按对局 uuid 拉进行中对局的头部信息（玩家、开局时间、房间）。"""
         res = await self.rpc_call(".lq.Lobby.fetchGameLiveInfo", {"game_uuid": game_uuid})

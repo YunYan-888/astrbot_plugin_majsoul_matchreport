@@ -111,6 +111,7 @@ APPLY_CLAIM_SECONDS = 600      # 同一份好友申请只让一个账号同意�
 POLL_TIMEOUT = 120             # 单轮扫描超时
 LOGIN_CONCURRENCY = 5          # 账号池同时登录时的并发上限（每个账号握手约 10s，串行会排很久）
 STATE_RPC_TIMEOUT = 8          # 批量查账号状态的超时
+START_TIME_RETRY_SECONDS = 180 # 「补开局时间」的重试间隔（好友列表/账号状态发现的局没有开局时间）
 END_SETTLE_SECONDS = 4         # 确认结束后等几秒让牌谱落库，保证第一次就查到（只查 1 次）
 LIVE_ABSENT_GRACE = 600        # 好友列表查不到（非好友/好友被删）时，观战列表消失多久才算结束
 MANUAL_ABSENT_GRACE = 120      # 手动查询对局（用户正在等结果）用更短的兜底等待
@@ -420,6 +421,8 @@ class AccountGameMonitor:
         self._contest_map_at = 0.0
         # 每个「还没查到的内部比赛场 uid」上次翻列表的时间，避免反复翻
         self._contest_try: Dict[str, float] = {}
+        # 每个「没有开局时间的待查对局」上次向观战接口要开局时间的时间，避免反复问
+        self._start_time_try: Dict[str, float] = {}
         self.contest_map_path = self.data_dir / "contest_ids.json"
         self._load_contest_map()
         self.seen_path = self.data_dir / "monitor_seen.json"
@@ -1277,6 +1280,25 @@ class AccountGameMonitor:
         except (TypeError, ValueError):
             return str(uid)
 
+    def _login_account_label(self, account: Dict[str, Any]) -> str:
+        """登录日志里的账号名：昵称 + 雀魂里显示的数字 ID。
+
+        账号池里存的 uid 是内部 account_id，直接打进日志会和游戏里看到的数字 ID 对不上
+        （还会和别的账号混在一起分不清），所以这里统一走 display_uid。
+        """
+        uid = str(account.get("uid") or "")
+        session = self._sessions.get(uid)
+        if session is not None:
+            try:
+                return session.label
+            except Exception:
+                pass
+        nickname = str(account.get("nickname") or "").strip() or str(
+            account.get("username") or ""
+        ).strip()
+        show = self.display_uid(uid) if uid else "未知账号"
+        return f"{nickname}({show})" if nickname else show
+
     def _sync_primary_conn(self) -> None:
         session = self._sessions.get(self.current_uid or "")
         self.conn = session.conn if session is not None else None
@@ -1318,36 +1340,67 @@ class AccountGameMonitor:
                 session.fail_count = 0
                 continue
             if session is not None and now < session.next_try_at:
-                errors.append(f"{uid}: {session.last_error or '等待重试'}")
+                errors.append(
+                    f"{self._login_account_label(account)}: {session.last_error or '等待重试'}"
+                )
                 continue
             todo.append(account)
 
         if todo:
-            # 所有待登录账号一起握手：串行的话每个要 10 多秒，账号越多越慢
-            results = await asyncio.gather(
-                *(self._open_connection(account) for account in todo),
-                return_exceptions=True,
-            )
-            for account, result in zip(todo, results):
-                uid = str(account.get("uid") or "")
-                if isinstance(result, BaseException):
-                    self._record_connect_failure(account, result, now)
-                    session = self._sessions.get(uid)
-                    errors.append(f"{uid}: {session.last_error if session else result}")
-                    continue
-                conn, method = result
+            # 所有待登录账号一起握手：串行的话每个要 10 多秒，账号越多越慢。
+            # 谁先连上谁先记「账号已连接」，不等最慢的那个——否则慢账号会拖到整批结束才
+            # 一起刷日志，而「token 登录失败」早就在并发握手时冒出来了，看着像全失败后又全好。
+            token_notes: List[str] = []
+
+            async def login_one(account: Dict[str, Any]):
                 try:
-                    session = self._register_session(account, conn, method)
-                    session.fail_count = 0
-                    session.next_try_at = 0.0
-                    session.last_error = ""
+                    conn, method = await self._open_connection(account, token_notes)
                 except asyncio.CancelledError:
                     raise
-                except Exception as exc:
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await asyncio.wait_for(conn.close(), timeout=10)
-                    self._record_connect_failure(account, exc, now)
-                    errors.append(f"{uid}: {exc}")
+                except BaseException as exc:  # 失败交给调用方记退避
+                    return account, exc, None
+                return account, None, (conn, method)
+
+            pending = {asyncio.create_task(login_one(account)) for account in todo}
+            try:
+                while pending:
+                    done, pending = await asyncio.wait(
+                        pending, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    for task in done:
+                        account, exc, ok = task.result()
+                        uid = str(account.get("uid") or "")
+                        if exc is not None:
+                            self._record_connect_failure(account, exc, now)
+                            session = self._sessions.get(uid)
+                            errors.append(
+                                f"{self._login_account_label(account)}: "
+                                f"{session.last_error if session else exc}"
+                            )
+                            continue
+                        conn, method = ok
+                        try:
+                            session = self._register_session(account, conn, method)
+                            session.fail_count = 0
+                            session.next_try_at = 0.0
+                            session.last_error = ""
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            with contextlib.suppress(asyncio.CancelledError, Exception):
+                                await asyncio.wait_for(conn.close(), timeout=10)
+                            self._record_connect_failure(account, exc, now)
+                            errors.append(f"{self._login_account_label(account)}: {exc}")
+            finally:
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await asyncio.gather(*pending, return_exceptions=True)
+            # token 失效放在所有「账号已连接」之后再说：这只是某个账号回退到账号密码，
+            # 不该抢在登录成功的日志前面，让人以为整批都登不上。
+            if token_notes:
+                self._event("token 登录失败", "；".join(token_notes), "WARN")
         online = self.online_sessions()
         if not online:
             raise RuntimeError("；".join(errors) or "没有登录成功的账号")
@@ -1358,7 +1411,7 @@ class AccountGameMonitor:
         elif self.current_uid not in online_uids:
             previous = self.current_uid
             self.current_uid = online[0].uid
-            self._event("切换账号", f"原账号 {previous} 不在线，改用 {online[0].label}", "INFO")
+            self._event("切换账号", f"原账号 {self._account_label(previous)} 不在线，改用 {online[0].label}", "INFO")
         self._reconnecting = False
         self._sync_primary_conn()
 
@@ -1376,12 +1429,15 @@ class AccountGameMonitor:
         session.next_try_at = now + min(60, 5 * (2 ** (session.fail_count - 1)))
         session.last_error = f"{exc.__class__.__name__}: {exc}"
 
-    async def _open_connection(self, account: Dict[str, Any]) -> Tuple[Any, str]:
+    async def _open_connection(
+        self, account: Dict[str, Any], notes: Optional[List[str]] = None
+    ) -> Tuple[Any, str]:
         """只做登录握手（token 优先，失败回退账号密码），可以在多个账号之间并发调用。
 
         返回 (连接, 登录方式)；失败直接抛异常，由调用方记退避。
+        notes 非空时，token 失效的提示先攒进这个列表，由调用方在所有账号登录结束后
+        统一输出——否则它会在并发握手时抢先出现，后面才刷一排「账号已连接」。
         """
-        uid = str(account.get("uid") or "")
         token = str(account.get("token") or "")
         username = str(account.get("username") or "")
         password = str(account.get("password") or "")
@@ -1398,15 +1454,18 @@ class AccountGameMonitor:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    self._event(
-                        "token 登录失败",
-                        f"{uid} {exc.__class__.__name__}: {exc or '无描述'}，回退账号密码",
-                        "WARN",
+                    message = (
+                        f"{self._login_account_label(account)} "
+                        f"{exc.__class__.__name__}: {exc or '无描述'}，回退账号密码"
                     )
+                    if notes is None:
+                        self._event("token 登录失败", message, "WARN")
+                    else:
+                        notes.append(message)
                     conn = None
             if conn is None:
                 if not username or not password:
-                    raise RuntimeError(f"账号 {uid} 缺少用户名或密码")
+                    raise RuntimeError(f"账号 {self._login_account_label(account)} 缺少用户名或密码")
                 method = "账号密码"
                 conn = await create_connection(
                     username=username, password=password, url_base=self.server_url
@@ -1436,7 +1495,8 @@ class AccountGameMonitor:
             self._sync_account_identity(account, actual_uid, nickname)
             self._event(
                 "账号ID修正",
-                f"{nickname} 账号池 ID {old_uid or '未知'} -> 游戏内 {actual_uid}",
+                f"{nickname} 账号池 ID {self.display_uid(old_uid) if old_uid else '未知'}"
+                f" -> 游戏内 {self.display_uid(actual_uid)}",
                 "INFO",
             )
 
@@ -1540,7 +1600,9 @@ class AccountGameMonitor:
                     json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
                 )
                 logger.info(
-                    f"[MajsoulMonitor] 账号池 ID 已同步: {old_uid or username} -> {actual_uid}"
+                    "[MajsoulMonitor] 账号池 ID 已同步: "
+                    f"{self.display_uid(old_uid) if old_uid else username} -> "
+                    f"{self.display_uid(actual_uid)}"
                 )
             except Exception as exc:
                 logger.warning(f"[MajsoulMonitor] 写回账号池 ID 失败: {exc}")
@@ -1824,9 +1886,9 @@ class AccountGameMonitor:
         room_id: int = 0,
         allow_unknown_mode: bool = False,
     ) -> bool:
-        """记录一局待查牌谱；已播报或已在待查列表里时返回 False。"""
+        """记录一局待查牌谱（已播报过返回 False；已在待查列表里的会把新玩家并进去）。"""
         uuid = str(uuid or "")
-        if not uuid or uuid in self._seen or uuid in self._pending:
+        if not uuid or uuid in self._seen:
             return False
         if not matched_targets:
             return False
@@ -1878,6 +1940,17 @@ class AccountGameMonitor:
                     )
                     return False
         first = matched_targets[0]
+        # 这局已经在待查列表里（多半是先前从好友列表里先发现的、当时只有一个人）：
+        # 把这一轮新看到的同桌监控玩家并进去，别直接丢掉 —— 否则同桌的第二个人永远不出现在播报里
+        existing = self._pending.get(uuid)
+        if existing is not None:
+            return self._merge_pending_targets(
+                existing,
+                matched_targets,
+                mode_id=mode_id,
+                contest_uid=contest_uid,
+                room_id=room_id,
+            )
         self._pending[uuid] = {
             "uuid": uuid,
             "account_id": int(first.get("account_id") or 0),
@@ -1907,6 +1980,86 @@ class AccountGameMonitor:
             "发现对局",
             f"{names} 正在 {place} 对局中，"
             f"记录观战 uuid={uuid}（来源：{via}；{how}）",
+            "INFO",
+        )
+        return True
+
+    def _merge_pending_targets(
+        self,
+        info: Dict[str, Any],
+        extra_targets: List[Dict[str, Any]],
+        mode_id: Any = 0,
+        contest_uid: Any = "",
+        room_id: Any = 0,
+    ) -> bool:
+        """同一局又发现了同桌的别的监控玩家：把新玩家补进已有的待查条目。
+
+        一局只播报一次，所以只能合并 targets，不能再建一条待查（否则会重复播报）。
+        返回是否真的补进了新人（补了要让调用方落盘）。
+        """
+        current = self._pending_targets(info)
+        have_ids = {
+            int(t.get("account_id") or 0) for t in current if int(t.get("account_id") or 0)
+        }
+        have_names = {
+            str(t.get("nickname") or "").strip()
+            for t in current
+            if str(t.get("nickname") or "").strip()
+        }
+        added: List[Dict[str, Any]] = []
+        for target in extra_targets:
+            if not isinstance(target, dict):
+                continue
+            aid = int(target.get("account_id") or 0)
+            nick = str(target.get("nickname") or "").strip()
+            if aid and aid in have_ids:
+                continue
+            if not aid and nick and nick in have_names:
+                continue
+            item = {"account_id": aid, "nickname": nick or str(aid or "")}
+            if aid:
+                have_ids.add(aid)
+            if nick:
+                have_names.add(nick)
+            added.append(item)
+        if not added:
+            return False
+        info["targets"] = current + added
+        # 待查条目原来没拿到的玩法 / 房间信息，用这一轮补上（比赛场要显示比赛场 ID）
+        mode_int = int(mode_id or 0)
+        contest = str(contest_uid or "").strip()
+        room_int = int(room_id or 0)
+        if not int(info.get("mode_id") or 0) and mode_int:
+            info["mode_id"] = mode_int
+        if not str(info.get("contest_uid") or "").strip() and contest:
+            info["contest_uid"] = contest
+        if contest:
+            # 映射可能这一轮才翻到：不管原来存的是内部 uid 还是空，都以当前映射为准
+            code = self.contest_code(contest)
+            if code and str(info.get("contest_code") or "") != code:
+                info["contest_code"] = code
+                kind = str(info.get("unranked_kind") or "contest")
+                info["unranked_label"] = self._unranked_label(
+                    kind, code, int(info.get("room_id") or 0)
+                )
+        if not int(info.get("room_id") or 0) and room_int:
+            info["room_id"] = room_int
+        if not info.get("unranked_kind"):
+            kind = self._unranked_kind(
+                int(info.get("mode_id") or 0),
+                info.get("contest_uid") or "",
+                info.get("room_id") or 0,
+            )
+            if kind:
+                info["unranked_kind"] = kind
+                info["unranked_label"] = self._unranked_label(
+                    kind, self.contest_code(info.get("contest_uid") or ""), info.get("room_id") or 0
+                )
+        names = "、".join(t["nickname"] for t in added)
+        self._event(
+            "同桌玩家",
+            f"uuid={info.get('uuid') or ''} 同一桌又发现监控玩家 {names}，"
+            f"合并进同一条播报（这局待播报的监控玩家共 {len(info['targets'])} 人）",
             "INFO",
         )
         return True
@@ -1973,6 +2126,16 @@ class AccountGameMonitor:
                 break
         if unknown_contest:
             await self.refresh_contest_ids(target=unknown_contest)
+        elif self._friend_states:
+            # 比赛场只能从好友列表发现，观战列表里看不到；这里也补一次「内部 uid → 比赛场 ID」，
+            # 否则播报里只能显示内部 uid
+            for state in self._friend_states.values():
+                uid = str(state.get("contest_uid") or "").strip()
+                if uid and uid not in self._contest_ids:
+                    unknown_contest = uid
+                    break
+            if unknown_contest:
+                await self.refresh_contest_ids(target=unknown_contest)
         # 非好友的待查对局才需要账号状态做「还在打」保护，好友走好友列表
         if self._has_live_branch_pending():
             await self._refresh_account_states()
@@ -2037,7 +2200,9 @@ class AccountGameMonitor:
         }
         for aid, state in self._friend_states.items():
             uuid = str(state.get("game_uuid") or "")
-            if not uuid or uuid in self._seen or uuid in self._pending:
+            # 已经在待查列表里的不跳过：同桌的另一个监控玩家也可能从自己的好友状态里
+            # 报出同一个 uuid，交给 _add_pending 把这个人并进这一局的待播报名单
+            if not uuid or uuid in self._seen:
                 continue
             nickname = str(state.get("nickname") or "").strip()
             if not any(int(t.get("account_id") or 0) == aid for t in targets) and (
@@ -2045,6 +2210,7 @@ class AccountGameMonitor:
             ):
                 continue
             mode_id = int(state.get("mode_id") or 0)
+            known_before = uuid in self._pending
             if self._add_pending(
                 uuid,
                 mode_id,
@@ -2057,7 +2223,8 @@ class AccountGameMonitor:
                 allow_unknown_mode=True,
             ):
                 added = True
-                friend_added += 1
+                if not known_before:
+                    friend_added += 1
 
         if added or touched:
             self._save_pending()
@@ -2401,15 +2568,19 @@ class AccountGameMonitor:
                 return True
         return False
 
-    def _log_friend_watch(self, info: Dict[str, Any], source: str, now: float) -> None:
-        """对局还在打时，每 T1 记一条「对局仍在进行中」的轮询情况（SCAN 级）。"""
+    def _watch_note(self, info: Dict[str, Any], now: float) -> str:
+        """对局还在打时记一次进度，返回「昵称（好友，已进行 X 分钟）」这样的片段。
+
+        片段由调用方合并成一条日志：一局一条日志的话，监控十几个好友时每轮要刷十几行。
+        返回空字符串表示这次不用记（同一轮扫描里 _process_pending 可能被调用两次）。
+        """
         uuid = str(info.get("uuid") or "")
         if not uuid:
-            return
+            return ""
         last, count = self._watch_log.get(uuid, (0.0, 0))
         if now - last < 5:
             # 同一轮扫描里 _process_pending 可能被调用两次（等牌谱落库那一下），别重复记
-            return
+            return ""
         count += 1
         self._watch_log[uuid] = (now, count)
         if len(self._watch_log) > 200:
@@ -2417,18 +2588,85 @@ class AccountGameMonitor:
                 if key not in self._pending:
                     self._watch_log.pop(key, None)
         relation = "好友" if self._pending_branch(info) == "friend" else "非好友"
-        detail = f"{info.get('nickname')}（{relation}） uuid={uuid} 对局仍在进行中（第 {count} 次检查"
+        text = f"{info.get('nickname')}（{relation}"
         started = float(info.get("start_time") or 0)
         if 0 < started <= now:
-            detail += f"，已进行 {int((now - started) // 60)} 分钟"
+            text += f"，已进行 {int((now - started) // 60)} 分钟"
         else:
             # 好友列表/账号状态发现的局没有开局时间，用第一次看到它的时间估算
             found = float(info.get("found_at") or 0)
             if 0 < found <= now:
-                detail += f"，已监控 {int((now - found) // 60)} 分钟"
-        interval = self.friend_poll_interval if relation == "好友" else self.poll_interval
-        detail += f"），{interval}s 后再看"
-        self._event("轮询观战", detail, "SCAN")
+                text += f"，已监控 {int((now - found) // 60)} 分钟"
+        return text + "）"
+
+    async def _fill_start_time(self, info: Dict[str, Any]) -> bool:
+        """给「没有开局时间」的待查对局补一个真实开局时间，补到就返回 True。
+
+        好友列表 / 账号状态发现的局只带 game_uuid，没有开局时间，日志里只能写「已监控 X 分钟」；
+        段位场用 fetchGameLiveInfo（按 uuid 直接查，被挤出观战列表也查得到），
+        比赛场用 fetchCustomizedContestGameLiveList（按大会内部 uid 拉它自己的观战列表），
+        拿到 start_time 之后就能和其它局一样写「已进行 X 分钟」。查不到就过一阵再试。
+        """
+        uuid = str(info.get("uuid") or "")
+        if not uuid or self.conn is None:
+            return False
+        now = time.time()
+        if now - float(self._start_time_try.get(uuid) or 0) < START_TIME_RETRY_SECONDS:
+            return False
+        self._start_time_try[uuid] = now
+        if len(self._start_time_try) > 500:
+            for key in list(self._start_time_try):
+                if key not in self._pending:
+                    self._start_time_try.pop(key, None)
+        started = 0
+        try:
+            live = await asyncio.wait_for(
+                self.conn.fetch_live_info(uuid), timeout=STATE_RPC_TIMEOUT
+            )
+            started = int((live or {}).get("start_time") or 0)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug(
+                f"[MajsoulMonitor] 取开局时间失败（fetchGameLiveInfo {uuid}）：{exc.__class__.__name__}: {exc}"
+            )
+        contest = str(info.get("contest_uid") or "").strip()
+        if started <= 0 and contest.isdigit():
+            try:
+                games = await asyncio.wait_for(
+                    self.conn.fetch_contest_live_games(int(contest)), timeout=STATE_RPC_TIMEOUT
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug(
+                    f"[MajsoulMonitor] 取比赛场观战列表失败（{contest}）：{exc.__class__.__name__}: {exc}"
+                )
+                games = []
+            for game in games or []:
+                if str(game.get("uuid") or "") == uuid:
+                    started = int(game.get("start_time") or 0)
+                    break
+        if started <= 0:
+            return False
+        info["start_time"] = started
+        self._event(
+            "开局时间",
+            f"{info.get('nickname') or uuid} uuid={uuid} 从观战接口补到开局时间，"
+            f"已进行 {int(max(0, now - started) // 60)} 分钟",
+            "SCAN",
+        )
+        return True
+
+    def _log_watching(self, notes: List[str]) -> None:
+        """把本轮所有「还在打」的玩家合并成一条轮询日志。"""
+        if not notes:
+            return
+        self._event(
+            "轮询观战",
+            "以下玩家对局仍在进行中：" + "、".join(notes) + f"，{self.scan_interval}s 后再看",
+            "SCAN",
+        )
 
     async def _refresh_account_states(self, targets: Optional[List[Dict[str, Any]]] = None) -> None:
         """刷新本轮账号状态：监控列表里的玩家（用于发现对局）+ 待查对局里的玩家。"""
@@ -2681,6 +2919,7 @@ class AccountGameMonitor:
         monitored_ids, monitored_names = self._monitored_index()
         dirty = False
         wait_settle = 0.0
+        watching: List[str] = []
         for key, info in list(self._pending.items()):
             if key not in self._pending:
                 continue
@@ -2739,8 +2978,13 @@ class AccountGameMonitor:
                 if info.get("absent_since"):
                     info["absent_since"] = 0
                     dirty = True
-                # 还在打：每轮都记一条「对局仍在进行中」，名字后面标好友/非好友
-                self._log_friend_watch(info, source, now)
+                # 还在打：本轮先攒着，循环结束后合并成一条日志（名字后面标好友/非好友）
+                if not float(info.get("start_time") or 0) and await self._fill_start_time(info):
+                    # 补到真实开局时间了：这条日志就能写「已进行 X 分钟」而不是「已监控」
+                    dirty = True
+                note = self._watch_note(info, now)
+                if note:
+                    watching.append(note)
                 continue
 
             if state == "unknown":
@@ -2917,6 +3161,7 @@ class AccountGameMonitor:
                 logger.error(f"[MajsoulMonitor] 播报回调失败 uuid={uuid}: {exc}", exc_info=True)
                 self._event("播报失败", f"uuid={uuid} {exc.__class__.__name__}: {exc}", "ERROR")
 
+        self._log_watching(watching)
         if dirty:
             self._save_pending()
         if wait_settle > 0 and settle_pass < 1:
@@ -3203,8 +3448,30 @@ class AccountGameMonitor:
                     break
             self._contest_map_at = now
             self._save_contest_map()
+            self._sync_pending_contest_codes()
         except Exception as exc:
             logger.debug(f"[MajsoulMonitor] 刷新比赛场 ID 失败: {exc}")
+
+    def _sync_pending_contest_codes(self) -> None:
+        """映射刷新后，把待播报条目里存着的内部 uid 换成真正的比赛场 ID。
+
+        待播报的条目是刚看到对局时建的，那时可能还没翻到映射（比赛场只能从好友列表
+        发现，第一次扫到时映射表多半是空的），不跟着改就一直是内部 uid。
+        """
+        if not self._contest_ids:
+            return
+        for info in self._pending.values():
+            uid = str(info.get("contest_uid") or "").strip()
+            if not uid:
+                continue
+            code = str(self._contest_ids.get(uid) or "")
+            if not code or code == str(info.get("contest_code") or ""):
+                continue
+            info["contest_code"] = code
+            if (info.get("unranked_kind") or "") == "contest" or not info.get("unranked_kind"):
+                info["unranked_label"] = self._unranked_label(
+                    "contest", code, int(info.get("room_id") or 0)
+                )
 
     def contest_code(self, contest_uid: Any) -> str:
         """比赛场的显示用 ID：查到映射就用真正的比赛场 ID，否则退回内部 ID。"""
@@ -3212,6 +3479,24 @@ class AccountGameMonitor:
         if not uid or uid == "0":
             return uid
         return self._contest_ids.get(uid) or uid
+
+    async def ensure_contest_code(self, contest_uid: Any) -> str:
+        """播报前确保「内部 uid → 比赛场 ID」映射就位：没有就现翻一次大会列表。
+
+        返回真正的比赛场 ID；翻不到返回空字符串（调用方退回内部 uid 或别的兜底）。
+        翻列表对同一个 uid 有 5 分钟节流，不会每局都请求。
+        """
+        uid = str(contest_uid or "").strip()
+        if not uid or uid == "0":
+            return ""
+        mapped = str(self._contest_ids.get(uid) or "")
+        if mapped:
+            return mapped
+        try:
+            await self.refresh_contest_ids(target=uid)
+        except Exception as exc:
+            logger.debug(f"[MajsoulMonitor] 补查比赛场 ID 失败: {exc}")
+        return str(self._contest_ids.get(uid) or "")
 
     def contest_name(self, contest_uid: Any) -> str:
         return self._contest_names.get(str(contest_uid or "").strip(), "")

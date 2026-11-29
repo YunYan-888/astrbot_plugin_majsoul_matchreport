@@ -66,7 +66,7 @@ LOG_DIR_NAME = "query_logs"
 LOG_RETAIN_DAYS = 30          # 日志保留天数默认值（插件设置里可以改，见 LOG_RETAIN_KEY）
 LOG_RETAIN_KEY = "log_retain_days"
 LOG_RETAIN_MAX_DAYS = 3650
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 # 群指令默认名（可在「指令设置」页修改）
 DEFAULT_CMD_ADD = "雀魂播报"
 DEFAULT_CMD_REMOVE = "删除播报"
@@ -812,21 +812,27 @@ def notice_field(raw: Any, name: str, default: Any = "") -> str:
 
 
 def group_leave_info(raw: Any) -> Tuple[str, str]:
-    """识别「机器人自己被踢出群聊 / 主动退出群聊」的群成员减少事件。
+    """识别「机器人自己被踢出群聊 / 主动退出群聊 / 群解散」的事件。
 
     返回 (群号, 原因文字)；不是这类事件时返回 ("", "")。
     """
     if notice_field(raw, "post_type") != "notice":
         return "", ""
-    if notice_field(raw, "notice_type") != "group_decrease":
-        return "", ""
+    notice_type = notice_field(raw, "notice_type")
     group_id = notice_field(raw, "group_id")
     if not group_id:
+        return "", ""
+    # 有的实现（NapCat / LLOneBot 的部分版本）群解散单独走 notice_type=group_dismiss
+    if notice_type == "group_dismiss":
+        return group_id, "群已解散"
+    if notice_type != "group_decrease":
         return "", ""
     sub_type = notice_field(raw, "sub_type")
     self_id = notice_field(raw, "self_id")
     user_id = notice_field(raw, "user_id")
     is_self = bool(self_id) and user_id == self_id
+    if sub_type == "dismiss":
+        return group_id, "群已解散"
     if sub_type == "kick_me" or (sub_type == "kick" and is_self):
         return group_id, "被踢出群聊"
     if sub_type == "leave" and is_self:
@@ -840,7 +846,26 @@ class GroupLeaveFilter(filter.CustomFilter):
     def filter(self, event: AstrMessageEvent, cfg: AstrBotConfig) -> bool:
         raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
         group_id, _reason = group_leave_info(raw)
-        return bool(group_id)
+        if group_id:
+            return True
+        # 诊断：收到了群成员减少/群解散类通知却没匹配上（比如平台给的 sub_type 不一样），
+        # 把关键字段记一笔，方便下次排查「退群了但没清理」。
+        try:
+            if notice_field(raw, "post_type") == "notice" and notice_field(
+                raw, "notice_type"
+            ) in ("group_decrease", "group_dismiss"):
+                logger.info(
+                    "[MajsoulMonitor] 忽略了一个群成员减少通知："
+                    f"notice_type={notice_field(raw, 'notice_type') or '-'} "
+                    f"sub_type={notice_field(raw, 'sub_type') or '-'} "
+                    f"群={notice_field(raw, 'group_id') or '-'} "
+                    f"user_id={notice_field(raw, 'user_id') or '-'} "
+                    f"operator_id={notice_field(raw, 'operator_id') or '-'} "
+                    f"self_id={notice_field(raw, 'self_id') or '-'}"
+                )
+        except Exception:
+            pass
+        return False
 
 
 # ── 牌谱回放 / 和牌详情 ──────────────────────────────
@@ -2357,6 +2382,8 @@ class MajsoulMonitorPlugin(Star):
         self._group_name_try: Dict[str, float] = {}
         # 上次从平台拉「群列表」的时间（整批同步群名用）
         self._group_names_synced_at: float = 0.0
+        # 退群兜底检查的后台任务（拿真实群列表对齐监控列表）
+        self._group_watchdog_task: Optional[asyncio.Task] = None
 
     # ── 生命周期 ──────────────────────────────────────
     async def initialize(self):
@@ -2421,6 +2448,14 @@ class MajsoulMonitorPlugin(Star):
             asyncio.create_task(self._sync_group_names(force=True))
         except Exception as exc:
             logger.debug(f"[MajsoulMonitor] 启动同步群名失败: {exc}")
+        # 退群兜底：不是所有平台都会上报「机器人退群」通知，定期拿真实群列表对齐一次
+        try:
+            old_watchdog = self._group_watchdog_task
+            if old_watchdog is not None and not old_watchdog.done():
+                old_watchdog.cancel()
+            self._group_watchdog_task = asyncio.create_task(self._group_watchdog_loop())
+        except Exception as exc:
+            logger.debug(f"[MajsoulMonitor] 启动退群兜底检查失败: {exc}")
 
     def _migrate_command_names(self) -> None:
         """把旧版默认指令名换成新的：雀魂播报+ → 雀魂播报，雀魂播报- → 删除播报。
@@ -2625,6 +2660,116 @@ class MajsoulMonitorPlugin(Star):
             save_group_names(self._group_names)
         except Exception as exc:
             logger.warning(f"[MajsoulMonitor] 保存群名缓存失败: {exc}")
+
+    async def _collect_platform_groups(self) -> Tuple[Dict[str, str], int]:
+        """向所有已连接的平台各要一次「群列表」。
+
+        返回 ({群号: 群名}, 成功应答的平台数)。成功应答数为 0 时调用方不要做「群已经不在了」的判断，
+        否则平台接口临时失败会被当成退群、把监控删光。
+        """
+        groups: Dict[str, str] = {}
+        answered = 0
+        insts = []
+        try:
+            manager = getattr(self.context, "platform_manager", None)
+            insts = list(getattr(manager, "platform_insts", None) or [])
+        except Exception:
+            insts = []
+        for platform in insts:
+            client = None
+            try:
+                getter = getattr(platform, "get_client", None)
+                if callable(getter):
+                    client = getter()
+            except Exception:
+                client = None
+            if client is None or not hasattr(client, "call_action"):
+                continue
+            try:
+                items = await client.call_action("get_group_list")
+            except Exception as exc:
+                logger.debug(f"[MajsoulMonitor] 拉取群列表失败，跳过这个平台: {exc}")
+                continue
+            answered += 1
+            for item in items or []:
+                gid = str(notice_field(item, "group_id") or "").strip()
+                if not gid:
+                    continue
+                groups[gid] = str(notice_field(item, "group_name") or "").strip()
+            # 顺手用这份列表刷新群名缓存，省一次请求
+            for gid, name in list(groups.items()):
+                if not name:
+                    continue
+                cached = self._group_names.get(gid) or {}
+                if cached.get("name") != name:
+                    self._group_names[gid] = {"name": name, "at": time.time()}
+        return groups, answered
+
+    async def _check_left_groups(self) -> Dict[str, int]:
+        """兜底：平台群列表里已经找不到的群，把这个群的监控全部清掉。
+
+        退群的 notice 事件不是每个平台/每个版本都会上报（机器人主动退群时尤其容易漏），
+        所以除了 on_group_leave 之外，再定期拿一次真实群列表来对齐。
+        返回 {"checked": 检查过的群数, "cleaned": 真的清理了的群数}。
+        """
+        groups, answered = await self._collect_platform_groups()
+        if not answered or not groups:
+            return {"checked": 0, "cleaned": 0}
+        candidates: set[str] = set()
+        for entry in list(self.monitored.values()):
+            if not isinstance(entry, dict):
+                continue
+            for g in entry.get("group_ids") or []:
+                text = str(g or "").strip()
+                if text:
+                    candidates.add(text)
+        for gid in list(self.group_settings.keys()):
+            text = str(gid or "").strip()
+            if text:
+                candidates.add(text)
+        missing = sorted(g for g in candidates if g not in groups)
+        cleaned = 0
+        for gid in missing:
+            stats = self._remove_group_monitoring(gid, "平台群列表里已经没有这个群了")
+            if stats["players"] or stats["removed"] or stats["settings"]:
+                cleaned += 1
+        if cleaned:
+            try:
+                save_group_names(self._group_names)
+            except Exception:
+                pass
+        return {"checked": len(candidates), "cleaned": cleaned}
+
+    async def _group_watchdog_loop(self) -> None:
+        """定期拿一次真实群列表，清理「已经不在群里」的监控。
+
+        平台还没连上（拿不到群列表）时 5 分钟后再试，拿到过一次之后改回 30 分钟一轮。
+        """
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            raise
+        while True:
+            delay = 1800
+            try:
+                result = await self._check_left_groups()
+                if not result["checked"]:
+                    # 没拿到任何平台群列表（可能刚启动还没连上），过几分钟再试
+                    delay = 300
+                elif result["cleaned"]:
+                    logger.info(
+                        f"[MajsoulMonitor] 退群兜底检查：对齐 {result['checked']} 个群，"
+                        f"清理 {result['cleaned']} 个已不在群里的监控"
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"[MajsoulMonitor] 退群兜底检查失败: {exc}")
+                delay = 300
+            try:
+                await asyncio.sleep(delay)
+            except asyncio.CancelledError:
+                raise
 
     async def _sync_group_names(self, force: bool = False) -> int:
         """从平台拉一次「群列表」，把群号→群名整批补齐。
@@ -4155,6 +4300,15 @@ class MajsoulMonitorPlugin(Star):
 
     async def terminate(self):
         self._running = False
+        if self._group_watchdog_task is not None:
+            self._group_watchdog_task.cancel()
+            try:
+                await self._group_watchdog_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+            self._group_watchdog_task = None
         if self._task:
             self._task.cancel()
             try:
@@ -4795,17 +4949,31 @@ class MajsoulMonitorPlugin(Star):
         unranked = str(info.get("unranked_kind") or "") or unranked_kind(
             head_mode, contest_uid, room_id
         )
-        # 比赛场要显示玩家看到的比赛场 ID，而不是对局 meta 里的内部 uid
+        # 比赛场要显示玩家看到的比赛场 ID，而不是对局 meta 里的内部 uid。
+        # 待播报条目里存的可能是早先还没翻到映射时的内部 uid，所以以当前的映射为准，
+        # 映射缺失就现翻一次大会列表（同一 uid 5 分钟内不会重复请求）
         contest_code = str(info.get("contest_code") or "").strip()
-        if not contest_code and contest_uid and self._monitor is not None:
+        if contest_code == contest_uid:
+            contest_code = ""
+        if contest_uid and self._monitor is not None:
             try:
-                contest_code = self._monitor.contest_code(contest_uid)
+                resolved = str(await self._monitor.ensure_contest_code(contest_uid) or "").strip()
             except Exception:
-                contest_code = contest_uid
+                resolved = ""
+            if resolved:
+                contest_code = resolved
+        if contest_uid and not contest_code:
+            # 大会列表里没翻到映射：播报里先只写「比赛场」，内部 uid 留在查询日志里方便排查
+            self._write_query_log(
+                nickname or str(account_id),
+                "比赛场ID未查到",
+                f"内部 uid={contest_uid}，大会列表里没翻到对应的比赛场 ID，播报里只写「比赛场」",
+                level="WARN",
+            )
         room_label = (
             unranked_label(
                 unranked,
-                contest_code or contest_uid,
+                contest_code,
                 room_id,
                 mode_name=friend_mode_label(head, _head_player_count(head)) if unranked == "friend" else "",
             )
@@ -4946,7 +5114,10 @@ class MajsoulMonitorPlugin(Star):
 
             # 补充消息：(文字, 图片路径或 None)
             extras: List[Tuple[str, Optional[str]]] = []
-            # 役满：同一桌里有多个监控玩家时，同一条役满只发一次（优先发荣和者的喜报）
+            # 役满：同一桌里有多个监控玩家时，同一个役满只发一次（优先发荣和者的喜报）。
+            # 去重键不能用 enumerate 的 index：每个座次拿到的列表都是「本局全部役满」，
+            # 顺序完全一致，按 index 去重会把别人的喜报误判成已发过而漏掉
+            # （比如甲点炮、乙胡字一色：甲的 deal 先把 index 标成已处理，乙的 win 就被跳过）。
             if raw and uuid:
                 seen_yakuman: set = set()
                 for p in group_list:
@@ -4962,15 +5133,21 @@ class MajsoulMonitorPlugin(Star):
                     for index, event in enumerate(yakuman_events):
                         if event.get("kind") not in ("win", "deal"):
                             continue
-                        if index in seen_yakuman:
+                        # 一条役满的身份：和牌者 + 局 + 役种（各座次看到的是同一条）
+                        key = (
+                            int(event.get("winner") or -1),
+                            str(event.get("label") or ""),
+                            tuple(str(n) for n in (event.get("names") or ())),
+                        )
+                        if key in seen_yakuman:
                             continue
                         if event.get("kind") == "deal" and any(
                             int(q["seat"]) == int(event.get("winner") or -1) for q in group_list
                         ):
-                            # 点炮的对象也是群里监控的人：喜报里已经写过，不再单独发悲报
-                            seen_yakuman.add(index)
+                            # 点炮的对象也是群里监控的人：喜报里已经写过，不再单独发悲报；
+                            # 这条不能记为已发，否则等会儿轮到这个人的喜报会被跳过
                             continue
-                        seen_yakuman.add(index)
+                        seen_yakuman.add(key)
                         image_path = self._yakuman_image(uuid, index, event)
                         if image_path is None:
                             # 图片生成失败时至少留一条日志，方便定位是牌面还原失败还是没装 Pillow
@@ -5033,20 +5210,26 @@ class MajsoulMonitorPlugin(Star):
                 try:
                     await self._send_notification(extra_text, [gid_s])
                     self._write_query_log(
-                        label, "追加播报", extra_text.replace("\n", " | "), level="INFO"
+                        label,
+                        "追加播报",
+                        f"群 {gid_s} | " + extra_text.replace("\n", " | "),
+                        level="INFO",
                     )
-                    logger.info(f"[MajsoulMonitor] 已追加播报 {label}：{extra_text.splitlines()[0]}")
+                    logger.info(
+                        f"[MajsoulMonitor] 已追加播报 {label} 到群 {gid_s}：{extra_text.splitlines()[0]}"
+                    )
                     if extra_image:
                         sent = await self._send_image(extra_image, [gid_s])
                         self._write_query_log(
                             label,
                             "追加播报",
-                            f"牌型图片 {extra_image}" if sent else f"牌型图片发送失败 {extra_image}",
+                            f"群 {gid_s} | "
+                            + (f"牌型图片 {extra_image}" if sent else f"牌型图片发送失败 {extra_image}"),
                             level="INFO" if sent else "WARN",
                         )
                         await asyncio.sleep(0.3)
                 except Exception as exc:
-                    logger.warning(f"[MajsoulMonitor] 追加播报失败 {label}: {exc}")
+                    logger.warning(f"[MajsoulMonitor] 追加播报失败 {label} 到群 {gid_s}: {exc}")
                 await asyncio.sleep(0.3)
 
     async def _resolve_monitored_player(self, nickname: str, allow_id: bool = True) -> Optional[Dict]:
