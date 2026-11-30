@@ -4,7 +4,7 @@ import re
 import time
 import urllib.parse
 from datetime import datetime
-from typing import Dict, List, Optional, Any, Tuple
+from typing import Dict, List, Optional, Any, Tuple, Set
 from pathlib import Path
 
 import aiohttp
@@ -66,7 +66,7 @@ LOG_DIR_NAME = "query_logs"
 LOG_RETAIN_DAYS = 30          # 日志保留天数默认值（插件设置里可以改，见 LOG_RETAIN_KEY）
 LOG_RETAIN_KEY = "log_retain_days"
 LOG_RETAIN_MAX_DAYS = 3650
-VERSION = "1.2.1"
+VERSION = "1.3.0"
 # 群指令默认名（可在「指令设置」页修改）
 DEFAULT_CMD_ADD = "雀魂播报"
 DEFAULT_CMD_REMOVE = "删除播报"
@@ -114,7 +114,9 @@ BROADCAST_CMD_DEFAULTS = {
 GROUP_SETTINGS_FILE = "majsoul_matchreport_group_settings.json"
 # 群名缓存：{group_id: {"name": "群名", "at": 更新时间}}，网页上显示「群名 + 群号」用
 GROUP_NAMES_FILE = "majsoul_matchreport_group_names.json"
+GROUP_INSTANCE_FILE = "majsoul_matchreport_group_instances.json"
 THEME_FILE = "majsoul_matchreport_theme.json"
+UI_SETTINGS_FILE = "majsoul_matchreport_ui_settings.json"
 # 四人模式ID -> 房间名称映射（仅四麻）
 FOUR_PLAYER_MODES = {
     "3":  "铜之间·四人南",
@@ -210,6 +212,7 @@ MONITOR_VALID_UNITS = ("day", "week", "month", "forever")
 MONITOR_VALID_DEFAULT_VALUE = 3
 MONITOR_VALID_DEFAULT_UNIT = "month"
 MONITOR_VALID_MAX_VALUE = 3650
+NF_DAILY_LIMIT_DEFAULT = 2
 
 
 def add_months(ts: float, months: int) -> float:
@@ -407,145 +410,549 @@ def _ids_majsoul() -> bool:
         return False
 
 
-def _data_path() -> Path:
-    base = StarTools.get_data_dir("astrbot_plugin_majsoul_matchreport")
+# ── 数据存储：按「平台实例」各存一套 ──────────────────────────────
+# QQ 官方机器人不同 bot 对同一个群拿到的 group_openid 不一样，同一个玩家也可能分别监控在
+# 两个 bot 的群里，所以监控玩家 / 群播报开关 / 群名都按平台实例分开存：
+#   data/plugin_data/<插件>/instances/<实例目录>/players.json
+#                                          /group_settings.json
+#                                          /group_names.json
+# 群 → 实例的归属记在 majsoul_matchreport_group_instances.json，发送时据此选平台。
+INSTANCE_PLAYERS_FILE = "players.json"
+INSTANCE_GROUP_SETTINGS_FILE = "group_settings.json"
+INSTANCE_GROUP_NAMES_FILE = "group_names.json"
+INSTANCE_META_FILE = "meta.json"
+INSTANCE_PREF_FILE = "active_instance.json"
+# OneBot 连接的目录名（实例 id 可能是中文昵称，落不到合法目录名）
+ONEBOT_DIR_NAME = "default_onebot"
+
+# 群号 → 平台实例 id（发送 / 查询时用）
+_GROUP_INSTANCE: Dict[str, str] = {}
+# 当前默认实例（管理页里选的那个）；群没有明确归属时兜底用它
+_ACTIVE_INSTANCE_ID = ""
+# OneBot 实例 id（迁移老数据时把纯数字群号归给它）
+_ONEBOT_INSTANCE_ID = ""
+# 实例 id → 显示名（网页下拉用）
+_INSTANCE_LABELS: Dict[str, str] = {}
+
+
+def set_instance_context(
+    active: str,
+    onebot: str = "",
+    labels: Optional[Dict[str, str]] = None,
+) -> None:
+    """插件初始化时告诉存储层：默认实例、OneBot 实例、各实例的显示名。"""
+    global _ACTIVE_INSTANCE_ID, _ONEBOT_INSTANCE_ID
+    _ACTIVE_INSTANCE_ID = str(active or "").strip()
+    _ONEBOT_INSTANCE_ID = str(onebot or "").strip()
+    _INSTANCE_LABELS.clear()
+    _INSTANCE_LABELS.update(
+        {str(k): str(v) for k, v in (labels or {}).items() if str(k).strip()}
+    )
+
+
+def active_instance_id() -> str:
+    return _ACTIVE_INSTANCE_ID
+
+
+def instance_label(instance_id: str) -> str:
+    return _INSTANCE_LABELS.get(str(instance_id or "")) or str(instance_id or "")
+
+
+def _fallback_instance() -> str:
+    """群没有登记归属时，数据落到哪个实例：默认实例 → OneBot → default。"""
+    return _ACTIVE_INSTANCE_ID or _ONEBOT_INSTANCE_ID or "default"
+
+
+def instance_for_group(group_id: Any) -> str:
+    return _GROUP_INSTANCE.get(str(group_id or "").strip(), "")
+
+
+def owner_instance(group_id: Any) -> str:
+    """这个群的数据应该存到哪个实例（没登记就用兜底）。"""
+    return instance_for_group(group_id) or _fallback_instance()
+
+
+def bind_group_instance(group_id: Any, instance_id: str) -> bool:
+    """记录这个群属于哪个平台实例；返回是否有变化。"""
+    gid = str(group_id or "").strip()
+    inst = str(instance_id or "").strip()
+    if not gid or not inst or _GROUP_INSTANCE.get(gid) == inst:
+        return False
+    _GROUP_INSTANCE[gid] = inst
+    _save_group_instances()
+    return True
+
+
+def unbind_group_instance(group_id: Any) -> None:
+    gid = str(group_id or "").strip()
+    if gid and _GROUP_INSTANCE.pop(gid, None) is not None:
+        _save_group_instances()
+
+
+def _group_instances_path() -> Path:
+    base = _plugin_data_dir()
     base.mkdir(parents=True, exist_ok=True)
-    return base / DATA_FILE
+    return base / GROUP_INSTANCE_FILE
 
 
-def _theme_path() -> Path:
-    base = StarTools.get_data_dir("astrbot_plugin_majsoul_matchreport")
-    base.mkdir(parents=True, exist_ok=True)
-    return base / THEME_FILE
+def load_group_instances() -> Dict[str, str]:
+    """读「群号 → 平台实例」归属表。"""
+    path = _group_instances_path()
+    data = _read_json(path)
+    if not isinstance(data, dict):
+        return {}
+    result: Dict[str, str] = {}
+    for gid, inst in data.items():
+        gid_s, inst_s = str(gid or "").strip(), str(inst or "").strip()
+        if gid_s and inst_s:
+            result[gid_s] = inst_s
+    return result
 
 
-def load_theme() -> Optional[str]:
-    """读取页面主题；文件不存在时返回 None，由前端沿用 localStorage。"""
-    path = _theme_path()
+def _save_group_instances() -> None:
+    try:
+        _group_instances_path().write_text(
+            json.dumps(_GROUP_INSTANCE, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except Exception as exc:
+        logger.debug(f"[MajsoulMonitor] 保存群归属失败: {exc}")
+
+
+def _read_json(path: Path) -> Any:
     if not path.exists():
         return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig") or "{}")
+        return json.loads(path.read_text(encoding="utf-8-sig") or "{}")
     except Exception:
         return None
+
+
+def _write_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+# ── 网页主题（跟着插件数据目录走，不按平台实例分） ──
+def _theme_path() -> Path:
+    return _plugin_data_dir() / THEME_FILE
+
+
+def load_theme() -> str:
+    """读取网页主题，没保存过时返回空串（前端据此决定是否回写本地偏好）。"""
+    data = _read_json(_theme_path())
+    if not isinstance(data, dict):
+        return ""
     theme = str(data.get("theme") or "").strip().lower()
-    return theme if theme in ("dark", "light") else None
+    return theme if theme in ("dark", "light") else ""
 
 
-def save_theme(theme: str):
-    _theme_path().write_text(
-        json.dumps({"theme": "dark" if theme == "dark" else "light"}, ensure_ascii=False),
-        encoding="utf-8",
+def save_theme(theme: str) -> None:
+    value = "dark" if str(theme or "").strip().lower() == "dark" else "light"
+    _write_json(_theme_path(), {"theme": value})
+
+
+# ── 插件自己的设置（不进 AstrBot 配置表单，避免被配置页重写时丢掉） ──
+def _ui_settings_path() -> Path:
+    return _plugin_data_dir() / UI_SETTINGS_FILE
+
+
+def load_ui_settings() -> Dict[str, Any]:
+    """读取插件页面保存的设置（API 节点、当前平台实例）。"""
+    data = _read_json(_ui_settings_path())
+    return data if isinstance(data, dict) else {}
+
+
+def save_ui_settings(values: Dict[str, Any]) -> None:
+    current = load_ui_settings()
+    for key, val in (values or {}).items():
+        current[key] = val
+    _write_json(_ui_settings_path(), current)
+
+
+def _safe_dir_name(instance_id: str) -> str:
+    """实例 id 变成目录名。
+
+    实例 id 可能是中文昵称，直接用会让目录名五花八门，所以：
+    - OneBot（所有 aiocqhttp 连接共用一套数据）固定落到 `default_onebot`
+    - 其它机器人（QQ 官方机器人）保持自己的 id 原样，只去掉路径分隔符等非法字符
+    """
+    raw = str(instance_id or "").strip()
+    if raw and _ONEBOT_INSTANCE_ID and raw == _ONEBOT_INSTANCE_ID:
+        return ONEBOT_DIR_NAME
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", raw).strip(" .")
+    if not name:
+        import hashlib
+
+        name = "inst_" + hashlib.md5(raw.encode("utf-8")).hexdigest()[:10]
+    if len(name) > 64:
+        import hashlib
+
+        name = name[:48] + "_" + hashlib.md5(raw.encode("utf-8")).hexdigest()[:10]
+    return name
+
+
+def _instances_root() -> Path:
+    base = _plugin_data_dir()
+    base.mkdir(parents=True, exist_ok=True)
+    return base / "instances"
+
+
+def load_active_instance_pref() -> str:
+    """插件配置里选中的平台实例的备份，配置被外部重置时还能恢复。"""
+    data = _read_json(_plugin_data_dir() / INSTANCE_PREF_FILE)
+    if isinstance(data, dict):
+        return str(data.get("instance_id") or "").strip()
+    return ""
+
+
+def save_active_instance_pref(instance_id: str) -> None:
+    inst = str(instance_id or "").strip()
+    if not inst:
+        # 空值不覆盖：宁可留着上次选中的机器人，也别让一次空提交把选择抹掉
+        return
+    try:
+        _write_json(_plugin_data_dir() / INSTANCE_PREF_FILE, {"instance_id": inst})
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(f"[MajsoulMonitor] 保存当前平台实例失败: {exc}")
+
+
+def _instance_dir(instance_id: str, create: bool = True) -> Path:
+    path = _instances_root() / _safe_dir_name(instance_id)
+    if create:
+        path.mkdir(parents=True, exist_ok=True)
+        meta = _read_json(path / INSTANCE_META_FILE)
+        if not isinstance(meta, dict) or str(meta.get("instance_id") or "") != str(instance_id):
+            try:
+                _write_json(
+                    path / INSTANCE_META_FILE,
+                    {"instance_id": str(instance_id), "label": instance_label(instance_id)},
+                )
+            except Exception:
+                pass
+    return path
+
+
+def list_instances() -> List[Tuple[str, Path]]:
+    """磁盘上已有的实例目录：[(实例 id, 目录)]。"""
+    root = _instances_root()
+    if not root.exists():
+        return []
+    result: List[Tuple[str, Path]] = []
+    for child in sorted(root.iterdir()):
+        if not child.is_dir():
+            continue
+        meta = _read_json(child / INSTANCE_META_FILE)
+        inst = ""
+        if isinstance(meta, dict):
+            inst = str(meta.get("instance_id") or "").strip()
+        result.append((inst or child.name, child))
+    return result
+
+
+def _legacy_path(name: str) -> Path:
+    base = _plugin_data_dir()
+    base.mkdir(parents=True, exist_ok=True)
+    return base / name
+
+
+def _normalize_monitored_entry(info: Dict) -> bool:
+    """老字段兼容：player_id → account_id、雀魂 ID 转换、近期战绩分列。返回是否改动。"""
+    changed = False
+    if not info.get("account_id") and info.get("player_id"):
+        try:
+            info["account_id"] = int(info["player_id"])
+            changed = True
+        except (TypeError, ValueError):
+            pass
+    if _ids_majsoul():
+        try:
+            raw = int(info.get("account_id") or 0)
+        except (TypeError, ValueError):
+            raw = 0
+        if raw:
+            info["account_id"] = int(to_account_id(raw))
+    legacy = info.get("recent_ranks")
+    if isinstance(legacy, list) and legacy:
+        ordered = list(reversed(legacy)) if info.get("ranks_order") != "asc" else list(legacy)
+        bucket = recent_rank_bucket_key(str(info.get("mode") or "") == "pl3")
+        if not info.get(bucket):
+            info[bucket] = [str(r) for r in ordered if str(r).isdigit()][-RECENT_RANK_LIMIT:]
+        info.pop("recent_ranks", None)
+        info["ranks_order"] = "asc"
+        changed = True
+    return changed
+
+
+def _entry_group_ids(info: Dict) -> List[str]:
+    gids: List[str] = []
+    for g in info.get("group_ids") or []:
+        text = str(g or "").strip()
+        if text and text not in gids:
+            gids.append(text)
+    return gids
+
+
+def _merge_monitored_entry(target: Dict[str, Dict], nickname: str, info: Dict) -> None:
+    """把某个实例文件里的一条记录并进总表：群列表取并集，其余字段取更新时间更晚的。"""
+    gids = _entry_group_ids(info)
+    current = target.get(nickname)
+    if not isinstance(current, dict):
+        entry = dict(info)
+        entry["group_ids"] = gids
+        target[nickname] = entry
+        return
+    merged_gids = _entry_group_ids(current)
+    for gid in gids:
+        if gid not in merged_gids:
+            merged_gids.append(gid)
+    try:
+        current_ts = int(current.get("latest_ts") or 0)
+    except (TypeError, ValueError):
+        current_ts = 0
+    try:
+        incoming_ts = int(info.get("latest_ts") or 0)
+    except (TypeError, ValueError):
+        incoming_ts = 0
+    if incoming_ts > current_ts:
+        base = dict(info)
+        base.update(current)
+        current = base
+    current["group_ids"] = merged_gids
+    mapping: Dict[str, Any] = {}
+    for source in (info.get("group_added_at"), current.get("group_added_at")):
+        if isinstance(source, dict):
+            for gid, value in source.items():
+                gid_s = str(gid or "").strip()
+                if gid_s and gid_s not in mapping:
+                    mapping[gid_s] = value
+    if mapping:
+        current["group_added_at"] = mapping
+    target[nickname] = current
+
+
+def _export_entry(info: Dict, instance_id: str, gids: List[str]) -> Optional[Dict]:
+    """导出给某个实例的那一份：只保留属于这个实例的群；一条群都不属于时返回 None。"""
+    own = [g for g in gids if owner_instance(g) == instance_id]
+    if gids and not own:
+        return None
+    part = dict(info)
+    part["group_ids"] = own
+    mapping = info.get("group_added_at")
+    if isinstance(mapping, dict):
+        part["group_added_at"] = {g: v for g, v in mapping.items() if g in own}
+    return part
+
+
+def _legacy_owner(group_id: str) -> str:
+    """老数据没记平台归属：纯数字群号归 OneBot，其余归当前默认实例。"""
+    gid = str(group_id or "").strip()
+    if gid.isdigit() and _ONEBOT_INSTANCE_ID:
+        return _ONEBOT_INSTANCE_ID
+    return _fallback_instance()
+
+
+def _migrate_legacy() -> bool:
+    """把根目录下的老数据文件迁进 instances/ 目录，只做一次（成功返回 True）。"""
+    legacy_players = _read_json(_legacy_path(DATA_FILE))
+    legacy_settings = _read_json(_legacy_path(GROUP_SETTINGS_FILE))
+    legacy_names = _read_json(_legacy_path(GROUP_NAMES_FILE))
+    if not isinstance(legacy_players, dict) and not isinstance(legacy_settings, dict) and not isinstance(legacy_names, dict):
+        return False
+    if isinstance(legacy_players, dict):
+        for nickname, info in legacy_players.items():
+            if not isinstance(info, dict):
+                continue
+            _normalize_monitored_entry(info)
+            for gid in _entry_group_ids(info):
+                _GROUP_INSTANCE.setdefault(gid, _legacy_owner(gid))
+        try:
+            save_monitored(legacy_players)
+        except Exception as exc:
+            logger.warning(f"[MajsoulMonitor] 迁移监控列表到实例目录失败: {exc}")
+    if isinstance(legacy_settings, dict):
+        for gid in list(legacy_settings.keys()):
+            gid_s = str(gid or "").strip()
+            if gid_s:
+                _GROUP_INSTANCE.setdefault(gid_s, _legacy_owner(gid_s))
+        try:
+            save_group_settings(legacy_settings)
+        except Exception as exc:
+            logger.debug(f"[MajsoulMonitor] 迁移群播报设置失败: {exc}")
+    if isinstance(legacy_names, dict):
+        for gid in list(legacy_names.keys()):
+            gid_s = str(gid or "").strip()
+            if gid_s:
+                _GROUP_INSTANCE.setdefault(gid_s, _legacy_owner(gid_s))
+        try:
+            save_group_names(legacy_names)
+        except Exception as exc:
+            logger.debug(f"[MajsoulMonitor] 迁移群名缓存失败: {exc}")
+    _save_group_instances()
+    if isinstance(legacy_players, dict) or isinstance(legacy_settings, dict) or isinstance(legacy_names, dict):
+        logger.info("[MajsoulMonitor] 已把监控数据按平台实例拆分到 instances/ 目录")
+    return True
+
+
+def _migrate_default_instance(instance_id: str) -> None:
+    """以前兜底写进 default 目录的数据，等用户选定实例后搬过去。"""
+    target = str(instance_id or "").strip()
+    if not target or target == "default":
+        return
+    root = _instances_root()
+    source = root / _safe_dir_name("default")
+    if not source.exists() or not source.is_dir():
+        return
+    dest = _instance_dir(target)
+    # 目标目录里已经有真正的数据就不搬（meta.json 是 _instance_dir 顺手写的，不算）
+    if any((dest / name).exists() for name in
+           (INSTANCE_PLAYERS_FILE, INSTANCE_GROUP_SETTINGS_FILE, INSTANCE_GROUP_NAMES_FILE)):
+        return
+    moved_gids: List[str] = []
+    for name in (INSTANCE_PLAYERS_FILE, INSTANCE_GROUP_SETTINGS_FILE, INSTANCE_GROUP_NAMES_FILE):
+        src = source / name
+        if not src.exists():
+            continue
+        try:
+            text = src.read_text(encoding="utf-8-sig")
+            (dest / name).write_text(text, encoding="utf-8")
+        except Exception as exc:
+            logger.debug(f"[MajsoulMonitor] 迁移 default 实例文件 {name} 失败: {exc}")
+            continue
+        payload = _read_json(source / name)
+        if name == INSTANCE_PLAYERS_FILE and isinstance(payload, dict):
+            for info in payload.values():
+                if isinstance(info, dict):
+                    moved_gids.extend(_entry_group_ids(info))
+        elif isinstance(payload, dict):
+            moved_gids.extend(str(g) for g in payload.keys())
+    # 群归属也要跟着改，否则迁移完这些群还算在 default 名下，界面上反而看不见
+    rebound = 0
+    for gid in moved_gids:
+        gid_s = str(gid or "").strip()
+        if gid_s and _GROUP_INSTANCE.get(gid_s, "default") == "default":
+            _GROUP_INSTANCE[gid_s] = target
+            rebound += 1
+    if rebound:
+        _save_group_instances()
+    try:
+        _write_json(
+            dest / INSTANCE_META_FILE,
+            {"instance_id": target, "label": instance_label(target)},
+        )
+    except Exception:
+        pass
+    logger.info(
+        f"[MajsoulMonitor] 已把 default 实例的数据迁移到 {target}"
+        + (f"（{rebound} 个群归属一并更新）" if rebound else "")
     )
 
 
 def load_monitored() -> Dict[str, Dict]:
-    """加载监控列表 {nickname: {account_id, latest_ts, mode, group_ids}}"""
-    path = _data_path()
-    if not path.exists():
-        return {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
-    except Exception:
-        return {}
-    if not isinstance(data, dict):
-        return data
-    majsoul_ids = _ids_majsoul()
-    # 老数据用的是 player_id 字段，统一迁移成 account_id，避免监控目标被过滤成空
+    """加载监控列表 {nickname: {account_id, latest_ts, mode, group_ids}}（所有实例合并）。"""
+    _GROUP_INSTANCE.update(load_group_instances())
+    insts = list_instances()
+    if not insts:
+        if not _migrate_legacy():
+            return {}
+        insts = list_instances()
+    _migrate_default_instance(_ACTIVE_INSTANCE_ID)
+    if insts and not any(inst == _ACTIVE_INSTANCE_ID for inst, _p in insts):
+        insts = list_instances()
+    data: Dict[str, Dict] = {}
     changed = False
-    for nickname, info in data.items():
-        if not isinstance(info, dict):
+    for inst, path in insts:
+        payload = _read_json(path / INSTANCE_PLAYERS_FILE)
+        if not isinstance(payload, dict):
             continue
-        if not info.get("account_id") and info.get("player_id"):
-            try:
-                info["account_id"] = int(info["player_id"])
-            except (TypeError, ValueError):
+        for nickname, info in payload.items():
+            if not isinstance(info, dict):
                 continue
-            changed = True
-        if majsoul_ids:
-            # 存档里是雀魂 ID，内存里统一换成 account_id
-            try:
-                raw = int(info.get("account_id") or 0)
-            except (TypeError, ValueError):
-                raw = 0
-            if raw:
-                info["account_id"] = int(to_account_id(raw))
-        # 近期战绩分三麻/四麻两份：老的单一 recent_ranks 按 entry["mode"] 归到对应那一份
-        legacy = info.get("recent_ranks")
-        if isinstance(legacy, list) and legacy:
-            ordered = list(reversed(legacy)) if info.get("ranks_order") != "asc" else list(legacy)
-            bucket = recent_rank_bucket_key(str(info.get("mode") or "") == "pl3")
-            if not info.get(bucket):
-                info[bucket] = [str(r) for r in ordered if str(r).isdigit()][-RECENT_RANK_LIMIT:]
-            info.pop("recent_ranks", None)
-            info["ranks_order"] = "asc"
-            changed = True
+            name = str(nickname or "").strip()
+            if not name:
+                continue
+            for gid in _entry_group_ids(info):
+                _GROUP_INSTANCE.setdefault(gid, inst)
+            if _normalize_monitored_entry(info):
+                changed = True
+            _merge_monitored_entry(data, name, info)
     if changed:
         try:
             save_monitored(data)
-            logger.info("[MajsoulMonitor] 已把监控列表里的 player_id 迁移为 account_id")
+            logger.info("[MajsoulMonitor] 已修正监控列表里的老字段")
         except Exception as exc:
             logger.warning(f"[MajsoulMonitor] 迁移监控列表字段失败: {exc}")
     return data
 
 
 def save_monitored(data: Dict[str, Dict]):
-    path = _data_path()
-    payload = data
-    if _ids_majsoul():
-        payload = {}
-        for nickname, info in data.items():
-            if not isinstance(info, dict):
-                payload[nickname] = info
+    """按实例拆分保存；某个玩家同时监控在多个 bot 的群里时，各存一份。"""
+    _export_majsoul = _ids_majsoul()
+    payloads: Dict[str, Dict[str, Dict]] = {}
+    for nickname, info in (data or {}).items():
+        if not isinstance(info, dict):
+            continue
+        name = str(nickname or "").strip()
+        if not name:
+            continue
+        gids = _entry_group_ids(info)
+        owners: List[str] = []
+        for gid in gids:
+            inst = owner_instance(gid)
+            if inst not in owners:
+                owners.append(inst)
+        if not owners:
+            owners = [_fallback_instance()]
+        for inst in owners:
+            part = _export_entry(info, inst, gids)
+            if part is None:
                 continue
-            copy = dict(info)
-            try:
-                copy["account_id"] = to_majsoul(int(info.get("account_id") or 0))
-            except (TypeError, ValueError):
-                pass
-            payload[nickname] = copy
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-
-
-def _group_settings_path() -> Path:
-    base = StarTools.get_data_dir("astrbot_plugin_majsoul_matchreport")
-    base.mkdir(parents=True, exist_ok=True)
-    return base / GROUP_SETTINGS_FILE
+            if _export_majsoul:
+                try:
+                    part["account_id"] = to_majsoul(int(part.get("account_id") or 0))
+                except (TypeError, ValueError):
+                    pass
+            payloads.setdefault(inst, {})[name] = part
+    known = {inst for inst, _p in list_instances()} | set(payloads)
+    for inst in known:
+        path = _instance_dir(inst) / INSTANCE_PLAYERS_FILE
+        try:
+            _write_json(path, payloads.get(inst) or {})
+        except Exception as exc:
+            logger.warning(f"[MajsoulMonitor] 保存实例 {inst} 的监控列表失败: {exc}")
 
 
 def load_group_settings() -> Dict[str, Dict[str, int]]:
-    """加载各群自己的播报开关 {group_id: {kind: 1/0}}；没设置过的群不在里面。"""
-    path = _group_settings_path()
-    if not path.exists():
-        return {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8-sig") or "{}")
-    except Exception as exc:
-        logger.warning(f"[MajsoulMonitor] 读取群播报设置失败: {exc}")
-        return {}
-    if not isinstance(data, dict):
-        return {}
+    """加载各群自己的播报开关 {group_id: {kind: 1/0}}；所有实例合并。"""
+    _GROUP_INSTANCE.update(load_group_instances())
+    insts = list_instances()
+    if not insts:
+        _migrate_legacy()
+        insts = list_instances()
     result: Dict[str, Dict[str, int]] = {}
-    for gid, values in data.items():
-        gid = str(gid or "").strip()
-        if not gid or not isinstance(values, dict):
+    for inst, path in insts:
+        data = _read_json(path / INSTANCE_GROUP_SETTINGS_FILE)
+        if not isinstance(data, dict):
             continue
-        item: Dict[str, int] = {}
-        for kind in BROADCAST_KINDS:
-            if kind not in values:
+        for gid, values in data.items():
+            gid = str(gid or "").strip()
+            if not gid or not isinstance(values, dict):
                 continue
-            try:
-                item[kind] = 1 if bool(int(values.get(kind))) else 0
-            except (TypeError, ValueError):
-                item[kind] = 1 if values.get(kind) else 0
-        if item:
-            result[gid] = item
+            _GROUP_INSTANCE.setdefault(gid, inst)
+            item: Dict[str, int] = dict(result.get(gid) or {})
+            for kind in BROADCAST_KINDS:
+                if kind not in values:
+                    continue
+                try:
+                    item[kind] = 1 if bool(int(values.get(kind))) else 0
+                except (TypeError, ValueError):
+                    item[kind] = 1 if values.get(kind) else 0
+            if item:
+                result[gid] = item
     return result
 
 
 def save_group_settings(data: Dict[str, Dict[str, int]]) -> None:
-    path = _group_settings_path()
-    payload: Dict[str, Dict[str, int]] = {}
+    payloads: Dict[str, Dict[str, Dict[str, int]]] = {}
     for gid, values in (data or {}).items():
         gid = str(gid or "").strip()
         if not gid or not isinstance(values, dict):
@@ -554,47 +961,70 @@ def save_group_settings(data: Dict[str, Dict[str, int]]) -> None:
         for kind in BROADCAST_KINDS:
             if kind in values:
                 item[kind] = 1 if values.get(kind) else 0
-        if item:
-            payload[gid] = item
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-
-
-def _group_names_path() -> Path:
-    base = StarTools.get_data_dir("astrbot_plugin_majsoul_matchreport")
-    base.mkdir(parents=True, exist_ok=True)
-    return base / GROUP_NAMES_FILE
+        if not item:
+            continue
+        payloads.setdefault(owner_instance(gid), {})[gid] = item
+    known = {inst for inst, _p in list_instances()} | set(payloads)
+    for inst in known:
+        path = _instance_dir(inst) / INSTANCE_GROUP_SETTINGS_FILE
+        try:
+            _write_json(path, payloads.get(inst) or {})
+        except Exception as exc:
+            logger.warning(f"[MajsoulMonitor] 保存实例 {inst} 的群播报设置失败: {exc}")
 
 
 def load_group_names() -> Dict[str, Dict[str, Any]]:
     """加载群号 → {name, at}（群名缓存，用来在网页上显示「群名 + 群号」）。"""
-    path = _group_names_path()
-    if not path.exists():
-        return {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8-sig") or "{}")
-    except Exception as exc:
-        logger.warning(f"[MajsoulMonitor] 读取群名缓存失败: {exc}")
-        return {}
-    if not isinstance(data, dict):
-        return {}
+    _GROUP_INSTANCE.update(load_group_instances())
+    insts = list_instances()
+    if not insts:
+        _migrate_legacy()
+        insts = list_instances()
     result: Dict[str, Dict[str, Any]] = {}
-    for gid, value in data.items():
-        gid = str(gid or "").strip()
-        if not gid or not isinstance(value, dict):
+    for inst, path in insts:
+        data = _read_json(path / INSTANCE_GROUP_NAMES_FILE)
+        if not isinstance(data, dict):
             continue
-        name = str(value.get("name") or "").strip()
-        if not name:
-            continue
-        try:
-            at = float(value.get("at") or 0)
-        except (TypeError, ValueError):
-            at = 0.0
-        result[gid] = {"name": name, "at": at}
+        for gid, value in data.items():
+            gid = str(gid or "").strip()
+            if not gid or not isinstance(value, dict):
+                continue
+            name = str(value.get("name") or "").strip()
+            if not name:
+                continue
+            _GROUP_INSTANCE.setdefault(gid, inst)
+            try:
+                at = float(value.get("at") or 0)
+            except (TypeError, ValueError):
+                at = 0.0
+            cached = result.get(gid) or {}
+            if not cached or at >= float(cached.get("at") or 0):
+                result[gid] = {"name": name, "at": at}
+    # 老版本把群名缓存在根目录，按实例拆分时可能漏掉一些（例如后来拿不到群信息的群），这里补上
+    try:
+        legacy = _legacy_path(GROUP_NAMES_FILE)
+        if legacy.exists():
+            data = _read_json(legacy)
+            if isinstance(data, dict):
+                for gid, value in data.items():
+                    gid = str(gid or "").strip()
+                    if not gid or gid in result or not isinstance(value, dict):
+                        continue
+                    name = str(value.get("name") or "").strip()
+                    if not name:
+                        continue
+                    try:
+                        at = float(value.get("at") or 0)
+                    except (TypeError, ValueError):
+                        at = 0.0
+                    result[gid] = {"name": name, "at": at}
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(f"[MajsoulMonitor] 读取旧版群名缓存失败: {exc}")
     return result
 
 
 def save_group_names(data: Dict[str, Dict[str, Any]]) -> None:
-    payload: Dict[str, Dict[str, Any]] = {}
+    payloads: Dict[str, Dict[str, Dict[str, Any]]] = {}
     for gid, value in (data or {}).items():
         gid = str(gid or "").strip()
         name = str((value or {}).get("name") or "").strip() if isinstance(value, dict) else ""
@@ -604,10 +1034,16 @@ def save_group_names(data: Dict[str, Dict[str, Any]]) -> None:
             at = float((value or {}).get("at") or 0)
         except (TypeError, ValueError):
             at = 0.0
-        payload[gid] = {"name": name, "at": at}
-    _group_names_path().write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+        payloads.setdefault(owner_instance(gid), {})[gid] = {"name": name, "at": at}
+    known = {inst for inst, _p in list_instances()} | set(payloads)
+    for inst in known:
+        path = _instance_dir(inst) / INSTANCE_GROUP_NAMES_FILE
+        try:
+            _write_json(path, payloads.get(inst) or {})
+        except Exception as exc:
+            logger.warning(f"[MajsoulMonitor] 保存实例 {inst} 的群名缓存失败: {exc}")
+
+
 
 
 def encode_account_id2(account_id: int) -> int:
@@ -811,62 +1247,8 @@ def notice_field(raw: Any, name: str, default: Any = "") -> str:
     return str(value).strip()
 
 
-def group_leave_info(raw: Any) -> Tuple[str, str]:
-    """识别「机器人自己被踢出群聊 / 主动退出群聊 / 群解散」的事件。
-
-    返回 (群号, 原因文字)；不是这类事件时返回 ("", "")。
-    """
-    if notice_field(raw, "post_type") != "notice":
-        return "", ""
-    notice_type = notice_field(raw, "notice_type")
-    group_id = notice_field(raw, "group_id")
-    if not group_id:
-        return "", ""
-    # 有的实现（NapCat / LLOneBot 的部分版本）群解散单独走 notice_type=group_dismiss
-    if notice_type == "group_dismiss":
-        return group_id, "群已解散"
-    if notice_type != "group_decrease":
-        return "", ""
-    sub_type = notice_field(raw, "sub_type")
-    self_id = notice_field(raw, "self_id")
-    user_id = notice_field(raw, "user_id")
-    is_self = bool(self_id) and user_id == self_id
-    if sub_type == "dismiss":
-        return group_id, "群已解散"
-    if sub_type == "kick_me" or (sub_type == "kick" and is_self):
-        return group_id, "被踢出群聊"
-    if sub_type == "leave" and is_self:
-        return group_id, "主动退出群聊"
-    return "", ""
-
-
-class GroupLeaveFilter(filter.CustomFilter):
-    """只让「机器人自己被踢出 / 主动退出群聊」的事件唤醒处理器。"""
-
-    def filter(self, event: AstrMessageEvent, cfg: AstrBotConfig) -> bool:
-        raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
-        group_id, _reason = group_leave_info(raw)
-        if group_id:
-            return True
-        # 诊断：收到了群成员减少/群解散类通知却没匹配上（比如平台给的 sub_type 不一样），
-        # 把关键字段记一笔，方便下次排查「退群了但没清理」。
-        try:
-            if notice_field(raw, "post_type") == "notice" and notice_field(
-                raw, "notice_type"
-            ) in ("group_decrease", "group_dismiss"):
-                logger.info(
-                    "[MajsoulMonitor] 忽略了一个群成员减少通知："
-                    f"notice_type={notice_field(raw, 'notice_type') or '-'} "
-                    f"sub_type={notice_field(raw, 'sub_type') or '-'} "
-                    f"群={notice_field(raw, 'group_id') or '-'} "
-                    f"user_id={notice_field(raw, 'user_id') or '-'} "
-                    f"operator_id={notice_field(raw, 'operator_id') or '-'} "
-                    f"self_id={notice_field(raw, 'self_id') or '-'}"
-                )
-        except Exception:
-            pass
-        return False
-
+# 退群不再自动清理监控：机器人退出群聊后，监控数据保留，
+# 由网页「按群聊」页进入时检查一次并把已退出的群标红，让用户自己决定删不删。
 
 # ── 牌谱回放 / 和牌详情 ──────────────────────────────
 def extract_paipu_id(text: str) -> str:
@@ -2382,8 +2764,13 @@ class MajsoulMonitorPlugin(Star):
         self._group_name_try: Dict[str, float] = {}
         # 上次从平台拉「群列表」的时间（整批同步群名用）
         self._group_names_synced_at: float = 0.0
-        # 退群兜底检查的后台任务（拿真实群列表对齐监控列表）
-        self._group_watchdog_task: Optional[asyncio.Task] = None
+        # 「按群聊」页的存活检查结果缓存：{gid: {"left": bool|None, "at": ts}}
+        self._group_alive_cache: Dict[str, Dict[str, Any]] = {}
+        # 群信息接口查失败的群：{gid: 失败时间}，一段时间内不再重问（群已注销的群永远查不到）
+        self._group_name_fail: Dict[str, float] = {}
+        # 这个群最近是哪个 OneBot 连接收到的：{群号: 平台实例 id}
+        # 数据上所有 OneBot 共用一套，但发消息要挑「确实在群里」的那个连接
+        self._group_event_pid: Dict[str, str] = {}
 
     # ── 生命周期 ──────────────────────────────────────
     async def initialize(self):
@@ -2391,6 +2778,22 @@ class MajsoulMonitorPlugin(Star):
             self._migrate_command_names()
         except Exception as exc:
             logger.warning(f"[MajsoulMonitor] 迁移指令名异常: {exc}")
+        # 先确定「用哪个平台实例」，再读数据（监控/开关/群名都按实例分目录存）
+        try:
+            ui_settings = load_ui_settings()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[MajsoulMonitor] 读取插件页面设置失败: {exc}")
+            ui_settings = {}
+        # AstrBot 的插件配置表单只保留 schema 里的键，这里把页面专属设置补回来
+        if ui_settings:
+            if not self.config.get("api_nodes") and ui_settings.get("api_nodes"):
+                self.config["api_nodes"] = ui_settings["api_nodes"]
+            if not self.config.get("platform_instance_id") and ui_settings.get("platform_instance_id"):
+                self.config["platform_instance_id"] = ui_settings["platform_instance_id"]
+        try:
+            self._setup_instance_context()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[MajsoulMonitor] 初始化平台实例状态失败: {exc}")
         self.monitored = load_monitored()
         try:
             self.group_settings = load_group_settings()
@@ -2424,9 +2827,11 @@ class MajsoulMonitorPlugin(Star):
         if self._running:
             # 登录雀魂账号 → 每 30s 扫观战列表发现对局 → 好友看观战入口/非好友等列表消失 → 查牌谱播报
             await self._start_monitor()
+            # 只统计当前机器人名下有群要播报的玩家，和监控列表页看到的一致
+            monitor_count = len(self._monitor_targets())
             self._log_system(
                 "插件已启用",
-                f"监控 {len(self.monitored)} 人，好友轮询间隔 "
+                f"监控 {monitor_count} 人（当前机器人），好友轮询间隔 "
                 f"{getattr(self._monitor, 'friend_poll_interval', friend_interval)} 秒，"
                 f"非好友轮询间隔 {getattr(self._monitor, 'poll_interval', interval)} 秒",
                 "INFO",
@@ -2436,7 +2841,7 @@ class MajsoulMonitorPlugin(Star):
             self._log_system("插件已禁用", "enabled=false，未启动监控（所有后台活动停止）", "WARN")
         self._cleanup_old_logs()
         logger.info(
-            f"[MajsoulMonitor] 对局监控已启动，监控 {len(self.monitored)} 人，"
+            f"[MajsoulMonitor] 对局监控已启动，监控 {monitor_count if self._running else 0} 人（当前机器人），"
             f"好友轮询间隔 {getattr(self._monitor, 'friend_poll_interval', friend_interval)} 秒，"
             f"非好友轮询间隔 {getattr(self._monitor, 'poll_interval', interval)} 秒"
             if self._running
@@ -2448,14 +2853,6 @@ class MajsoulMonitorPlugin(Star):
             asyncio.create_task(self._sync_group_names(force=True))
         except Exception as exc:
             logger.debug(f"[MajsoulMonitor] 启动同步群名失败: {exc}")
-        # 退群兜底：不是所有平台都会上报「机器人退群」通知，定期拿真实群列表对齐一次
-        try:
-            old_watchdog = self._group_watchdog_task
-            if old_watchdog is not None and not old_watchdog.done():
-                old_watchdog.cancel()
-            self._group_watchdog_task = asyncio.create_task(self._group_watchdog_loop())
-        except Exception as exc:
-            logger.debug(f"[MajsoulMonitor] 启动退群兜底检查失败: {exc}")
 
     def _migrate_command_names(self) -> None:
         """把旧版默认指令名换成新的：雀魂播报+ → 雀魂播报，雀魂播报- → 删除播报。
@@ -2526,7 +2923,7 @@ class MajsoulMonitorPlugin(Star):
             # T1「好友轮询间隔」：好友的局每 T1 秒看一次观战入口还在不在
             friend_poll_interval=max(10, int(self.config.get("friend_poll_interval", 30))),
             daily_limit=int(self.config.get("daily_paipu_limit", 200)),
-            nonfriend_daily_limit=int(self.config.get("nonfriend_daily_limit", 2)),
+            nonfriend_daily_limit=self._cfg_int("nonfriend_daily_limit", NF_DAILY_LIMIT_DEFAULT),
             monitor_three_player=bool(self.config.get("monitor_three_player", True)),
             monitor_east=bool(self.config.get("monitor_east", True)),
             auto_approve_friends=bool(self.config.get("auto_approve_friends", True)),
@@ -2639,12 +3036,19 @@ class MajsoulMonitorPlugin(Star):
         if not gid:
             return
         now = time.time()
+        # 先把群记到收到消息的这个机器人名下，群名才会存进对应实例的目录
+        inst = self._event_instance_id(event) or active_instance_id()
+        if inst:
+            bind_group_instance(gid, inst)
         cached = self._group_names.get(gid) or {}
         if cached.get("name") and now - float(cached.get("at") or 0) < 6 * 3600:
             return
         if now - float(self._group_name_try.get(gid) or 0) < 600:
             return
         self._group_name_try[gid] = now
+        name = await self._ensure_group_name(event=event, group_id=gid)
+        if name:
+            return
         getter = getattr(event, "get_group", None)
         if not callable(getter):
             return
@@ -2660,6 +3064,60 @@ class MajsoulMonitorPlugin(Star):
             save_group_names(self._group_names)
         except Exception as exc:
             logger.warning(f"[MajsoulMonitor] 保存群名缓存失败: {exc}")
+
+    async def _ensure_group_name(
+        self,
+        event: Optional[AstrMessageEvent] = None,
+        group_id: Any = "",
+        platform: Any = None,
+    ) -> str:
+        """确保某个群有群名：没有就现问一次平台接口，拿到就缓存。
+
+        QQ 官方机器人的消息事件没有 get_group()，群名只能靠「获取群基本信息」接口，
+        所以写日志前先调这里补一次；失败按 10 分钟不重试记负数缓存。
+        """
+        gid = str(group_id or "").strip()
+        if not gid and event is not None:
+            try:
+                gid = str(event.get_group_id() or "").strip()
+            except Exception:
+                gid = ""
+        if not gid:
+            return ""
+        cached = str((self._group_names.get(gid) or {}).get("name") or "").strip()
+        if cached:
+            return cached
+        if not self._is_qq_official_group(gid):
+            return ""
+        now = time.time()
+        if now - float(self._group_name_fail.get(gid) or 0) < 600:
+            return ""
+        if platform is None and event is not None:
+            platform = self._find_platform(platform_id=self._raw_platform_id(event))
+        if platform is None:
+            platform = self._qq_official_platform()
+        if platform is None:
+            return ""
+        pname, _pid = self._platform_meta(platform)
+        if pname not in self.QQ_OFFICIAL_PLATFORM_NAMES:
+            return ""
+        try:
+            info, err = await self._qq_official_group_info_ex(platform, gid)
+        except Exception:
+            return ""
+        name = str((info or {}).get("group_name") or "").strip()
+        if not name:
+            if self._qq_official_left_error(err) is False:
+                return ""
+            self._group_name_fail[gid] = now
+            return ""
+        self._group_name_fail.pop(gid, None)
+        self._group_names[gid] = {"name": name, "at": now}
+        try:
+            save_group_names(self._group_names)
+        except Exception as exc:
+            logger.debug(f"[MajsoulMonitor] 保存群名缓存失败: {exc}")
+        return name
 
     async def _collect_platform_groups(self) -> Tuple[Dict[str, str], int]:
         """向所有已连接的平台各要一次「群列表」。
@@ -2704,72 +3162,6 @@ class MajsoulMonitorPlugin(Star):
                 if cached.get("name") != name:
                     self._group_names[gid] = {"name": name, "at": time.time()}
         return groups, answered
-
-    async def _check_left_groups(self) -> Dict[str, int]:
-        """兜底：平台群列表里已经找不到的群，把这个群的监控全部清掉。
-
-        退群的 notice 事件不是每个平台/每个版本都会上报（机器人主动退群时尤其容易漏），
-        所以除了 on_group_leave 之外，再定期拿一次真实群列表来对齐。
-        返回 {"checked": 检查过的群数, "cleaned": 真的清理了的群数}。
-        """
-        groups, answered = await self._collect_platform_groups()
-        if not answered or not groups:
-            return {"checked": 0, "cleaned": 0}
-        candidates: set[str] = set()
-        for entry in list(self.monitored.values()):
-            if not isinstance(entry, dict):
-                continue
-            for g in entry.get("group_ids") or []:
-                text = str(g or "").strip()
-                if text:
-                    candidates.add(text)
-        for gid in list(self.group_settings.keys()):
-            text = str(gid or "").strip()
-            if text:
-                candidates.add(text)
-        missing = sorted(g for g in candidates if g not in groups)
-        cleaned = 0
-        for gid in missing:
-            stats = self._remove_group_monitoring(gid, "平台群列表里已经没有这个群了")
-            if stats["players"] or stats["removed"] or stats["settings"]:
-                cleaned += 1
-        if cleaned:
-            try:
-                save_group_names(self._group_names)
-            except Exception:
-                pass
-        return {"checked": len(candidates), "cleaned": cleaned}
-
-    async def _group_watchdog_loop(self) -> None:
-        """定期拿一次真实群列表，清理「已经不在群里」的监控。
-
-        平台还没连上（拿不到群列表）时 5 分钟后再试，拿到过一次之后改回 30 分钟一轮。
-        """
-        try:
-            await asyncio.sleep(30)
-        except asyncio.CancelledError:
-            raise
-        while True:
-            delay = 1800
-            try:
-                result = await self._check_left_groups()
-                if not result["checked"]:
-                    # 没拿到任何平台群列表（可能刚启动还没连上），过几分钟再试
-                    delay = 300
-                elif result["cleaned"]:
-                    logger.info(
-                        f"[MajsoulMonitor] 退群兜底检查：对齐 {result['checked']} 个群，"
-                        f"清理 {result['cleaned']} 个已不在群里的监控"
-                    )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                logger.debug(f"[MajsoulMonitor] 退群兜底检查失败: {exc}")
-                delay = 300
-            try:
-                await asyncio.sleep(delay)
-            except asyncio.CancelledError:
-                raise
 
     async def _sync_group_names(self, force: bool = False) -> int:
         """从平台拉一次「群列表」，把群号→群名整批补齐。
@@ -2820,6 +3212,45 @@ class MajsoulMonitorPlugin(Star):
                     continue
                 self._group_names[gid] = {"name": name, "at": now}
                 updated += 1
+        # QQ 官方机器人没有群列表接口，只能逐个群查群信息（需要官方白名单权限，失败静默）
+        for platform in insts:
+            pname, pid = self._platform_meta(platform)
+            if pname not in self.QQ_OFFICIAL_PLATFORM_NAMES:
+                continue
+            targets: set[str] = set()
+            for entry in list(self.monitored.values()):
+                if not isinstance(entry, dict):
+                    continue
+                for g in entry.get("group_ids") or []:
+                    targets.add(str(g or "").strip())
+            targets.update(str(g or "").strip() for g in self._group_names.keys())
+            targets.update(str(g or "").strip() for g in self.group_settings.keys())
+            for gid in sorted(t for t in targets if self._is_qq_official_group(t)):
+                cached = self._group_names.get(gid) or {}
+                if cached.get("name") and now - float(cached.get("at") or 0) < 6 * 3600:
+                    continue
+                # openid 是按机器人分配的：拿别的机器人的群去问这个机器人，
+                # 只会得到「请求的资源不存在」，所以先按归属过滤
+                if (instance_for_group(gid) or pid) != pid:
+                    continue
+                # 刚查失败过的群先别再问：群注销/被踢后永远查不到，反复问只会刷日志
+                if now - float(self._group_name_fail.get(gid) or 0) < 6 * 3600:
+                    continue
+                if (self._group_alive_cache.get(gid) or {}).get("left") is True:
+                    continue
+                info, err = await self._qq_official_group_info_ex(platform, gid)
+                name = str(info.get("group_name") or "").strip()
+                if not name:
+                    self._group_name_fail[gid] = now
+                    # 整个机器人没有这个接口权限时，后面的群不用挨个试了
+                    if self._qq_official_left_error(err) is False:
+                        break
+                    continue
+                self._group_name_fail.pop(gid, None)
+                if name == cached.get("name"):
+                    continue
+                self._group_names[gid] = {"name": name, "at": now}
+                updated += 1
         if updated:
             try:
                 save_group_names(self._group_names)
@@ -2827,6 +3258,190 @@ class MajsoulMonitorPlugin(Star):
                 logger.warning(f"[MajsoulMonitor] 保存群名缓存失败: {exc}")
             logger.info(f"[MajsoulMonitor] 已同步 {updated} 个群名")
         return updated
+
+    @staticmethod
+    def _qq_official_http(platform: Any):
+        """找出 QQ 官方适配器里能发原始请求的对象（botpy 的 BotHttp），没有则返回 None。"""
+        client = getattr(platform, "client", None)
+        for candidate in (
+            getattr(getattr(client, "api", None), "_http", None),
+            getattr(client, "http", None),
+            getattr(getattr(platform, "api", None), "_http", None),
+            getattr(platform, "http", None),
+        ):
+            if candidate is not None and hasattr(candidate, "request"):
+                return candidate
+        return None
+
+    @classmethod
+    async def _qq_official_request_ex(
+        cls,
+        platform: Any,
+        method: str,
+        path: str,
+        path_params: Optional[Dict[str, Any]] = None,
+        query: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[Dict[str, Any], str]:
+        """用 botpy 的 Route 直接请求 QQ 官方 v2 接口，返回 (响应体, 错误文本)。
+
+        botpy 在非 2xx 响应时抛异常，异常里只有 message（例如「应用无接口访问权限」），
+        拿不到数字错误码，所以把文本留下来给调用方判断失败原因。
+        """
+        http = cls._qq_official_http(platform)
+        if http is None:
+            return {}, "没有可用的 HTTP 客户端"
+        try:
+            from botpy.http import Route
+        except Exception:  # noqa: BLE001
+            return {}, "botpy 未安装"
+        route = Route(method, path, **(path_params or {}))
+        kwargs: Dict[str, Any] = {}
+        if query:
+            kwargs["params"] = {k: str(v) for k, v in query.items()}
+        try:
+            payload = await http.request(route, **kwargs)
+        except Exception as exc:  # noqa: BLE001
+            text = str(exc).strip() or exc.__class__.__name__
+            logger.debug(f"[MajsoulMonitor] 请求 QQ 官方接口 {path} 失败: {text}")
+            return {}, text
+        return (payload if isinstance(payload, dict) else {}), ""
+
+    @classmethod
+    async def _qq_official_request(
+        cls,
+        platform: Any,
+        method: str,
+        path: str,
+        path_params: Optional[Dict[str, Any]] = None,
+        query: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """用 botpy 的 Route 直接请求 QQ 官方 v2 接口，失败/无权限返回空字典。"""
+        payload, _err = await cls._qq_official_request_ex(platform, method, path, path_params, query)
+        return payload
+
+    # 官方接口报错时 botpy 只给 message 文本，这里按关键词区分「没权限」和「机器人已经不在群里」
+    _QQ_OFFICIAL_NO_PERM_HINTS = (
+        "无接口访问权限", "无权限", "11253", "forbidden", "permission denied", "权限",
+    )
+    _QQ_OFFICIAL_LEFT_HINTS = (
+        "不在群", "不在该群", "非群成员", "不是群成员", "未加入", "已被移出", "被踢",
+        # 群已解散 / 注销：openid 失效，机器人当然也不在群里了
+        "资源不存在", "已注销", "群不存在", "群已解散",
+        "not in group", "not in the group", "not a member", "removed from group", "kicked",
+    )
+
+    @classmethod
+    def _qq_official_left_error(cls, text: str) -> Optional[bool]:
+        """按错误文本判断机器人还在不在群里。
+
+        返回 True 表示已经退出（群不存在/被踢/不在群内），False 表示只是没有接口权限
+        （说明不了），None 表示判断不了。
+        """
+        low = str(text or "").strip().lower()
+        if not low:
+            return None
+        for hint in cls._QQ_OFFICIAL_NO_PERM_HINTS:
+            if hint.lower() in low:
+                return False
+        for hint in cls._QQ_OFFICIAL_LEFT_HINTS:
+            if hint.lower() in low:
+                return True
+        return None
+
+    @classmethod
+    async def _qq_official_group_info_ex(
+        cls, platform: Any, group_id: str
+    ) -> Tuple[Dict[str, Any], str]:
+        """查 QQ 官方群信息，返回 (响应体, 错误文本)；没权限/群已注销时响应体为空。"""
+        return await cls._qq_official_request_ex(
+            platform,
+            "GET",
+            "/v2/groups/{group_openid}/info",
+            {"group_openid": group_id},
+        )
+
+    @staticmethod
+    async def _qq_official_group_info(platform: Any, group_id: str) -> Dict[str, Any]:
+        """查 QQ 官方群信息（仅白名单机器人可用，失败就静默返回空）。"""
+        info, _err = await MajsoulMonitorPlugin._qq_official_group_info_ex(platform, group_id)
+        return info
+
+    # 「获取群成员列表」接口每次最多 30 条，这个上限防止群太大时把接口打爆（60 QPM）
+    _QQ_OFFICIAL_MEMBER_MAX_PAGES = 10
+    # 拿不到成员列表（多半是没权限）时，隔多久再试一次
+    _QQ_OFFICIAL_NO_PERMISSION_TTL = 1800
+
+    @classmethod
+    async def _qq_official_fetch_members(cls, platform: Any, group_id: str) -> Optional[List[Dict[str, Any]]]:
+        """拉取 QQ 官方群成员列表（含 member_role：member/owner/admin）。
+
+        返回 None 表示这个机器人没有该接口权限或请求失败，调用方应回退到 admins_id。
+        """
+        members: List[Dict[str, Any]] = []
+        cursor = ""
+        for page in range(cls._QQ_OFFICIAL_MEMBER_MAX_PAGES):
+            payload, err = await cls._qq_official_request_ex(
+                platform,
+                "GET",
+                "/v2/groups/{group_openid}/members",
+                {"group_openid": group_id},
+                {"cursor": cursor} if cursor else None,
+            )
+            if not payload:
+                if err:
+                    logger.info(f"[MajsoulMonitor] 读取 QQ 官方群 {self._log_group_names(group_id)} 成员列表失败：{err}")
+                return None if page == 0 else members
+            code = payload.get("code")
+            if code:  # 业务错误码，例如 11253 应用无接口访问权限
+                logger.info(
+                    f"[MajsoulMonitor] 读取 QQ 官方群 {group_id} 成员列表失败："
+                    f"{code} {payload.get('message') or payload.get('msg') or ''}"
+                )
+                return None
+            batch = payload.get("members")
+            if isinstance(batch, list):
+                members.extend(item for item in batch if isinstance(item, dict))
+            next_cursor = str(payload.get("next_cursor") or "").strip()
+            if not next_cursor or next_cursor == cursor:
+                return members
+            cursor = next_cursor
+        logger.info(
+            f"[MajsoulMonitor] QQ 官方群 {group_id} 成员过多，只读取了前 "
+            f"{cls._QQ_OFFICIAL_MEMBER_MAX_PAGES * 30} 人，更靠后的管理员暂不识别"
+        )
+        return members
+
+    async def _qq_official_owner_admins(self, group_id: str) -> Tuple[str, Set[str]]:
+        """用群成员列表接口判断 QQ 官方群的群主/管理员（兜底仍是 admins_id 配置）。"""
+        now = time.time()
+        cache = getattr(self, "_qq_official_role_cache", None)
+        if cache is None:
+            self._qq_official_role_cache = cache = {}
+        hit = cache.get(group_id)
+        if hit and now - hit[0] < hit[3]:
+            return hit[1], hit[2]
+        platform = self._qq_official_platform()
+        members = await self._qq_official_fetch_members(platform, group_id) if platform is not None else None
+        if members is None:
+            cache[group_id] = (now, "", set(), self._QQ_OFFICIAL_NO_PERMISSION_TTL)
+            return "", set()
+        owner = ""
+        admins: Set[str] = set()
+        for member in members:
+            openid = str(member.get("member_openid") or "").strip()
+            if not openid:
+                continue
+            role = str(member.get("member_role") or "").strip().lower()
+            if role == "owner":
+                owner = openid
+            elif role in ("admin", "administrator"):
+                admins.add(openid)
+        cache[group_id] = (now, owner, admins, self._GROUP_ROLE_TTL)
+        if owner or admins:
+            logger.info(
+                f"[MajsoulMonitor] QQ 官方群 {group_id} 身份识别成功：群主 {owner or '-'}、管理员 {len(admins)} 人"
+            )
+        return owner, admins
 
     def _default_broadcast(self, kind: str) -> bool:
         """插件设置里的默认开关：所有群的初始默认值。"""
@@ -2891,12 +3506,19 @@ class MajsoulMonitorPlugin(Star):
         return self._group_setting(group_id, kind)
 
     def _monitored_groups(self, entry: Dict, now: float = 0) -> List[str]:
-        """这个玩家还在有效期内的群。"""
+        """这个玩家还在有效期内、且属于当前机器人的群。
+
+        群号是按机器人（AppID）隔离的：切到另一个机器人后，别的机器人名下的群
+        既发不出去、也不该参与「这局要不要播报」的判断，所以这里统一过滤掉。
+        """
         current = now or time.time()
+        active = active_instance_id()
         groups: List[str] = []
         for gid in entry.get("group_ids") or []:
             gid_s = str(gid or "").strip()
             if not gid_s or gid_s in groups:
+                continue
+            if active and (instance_for_group(gid_s) or active) != active:
                 continue
             if self._group_expired(entry, gid_s, current):
                 continue
@@ -2946,10 +3568,17 @@ class MajsoulMonitorPlugin(Star):
 
     def _monitor_targets(self) -> List[Dict]:
         """当前需要监控的账号列表（跳过已过期；兼容老数据的 player_id 字段）。"""
+        if not self._plugin_active():
+            # 选中的机器人没启用：不轮询、不播报，等切回已启用的实例再说
+            return []
         targets = []
         now = time.time()
         for nickname, info in list(self.monitored.items()):
             if self._monitor_expired(info, now):
+                continue
+            # 只轮询在当前机器人名下有群要播报的玩家：别的机器人的群既发不出去，
+            # 也没必要占着账号池的轮询额度
+            if not self._monitored_groups(info, now):
                 continue
             try:
                 account_id = int(info.get("account_id") or info.get("player_id") or 0)
@@ -3110,6 +3739,214 @@ class MajsoulMonitorPlugin(Star):
             self._api_uuid_links, ["GET"],
             "生成观战/牌谱链接"
         )
+        self.context.register_web_api(
+            "/astrbot_plugin_majsoul_matchreport/api/platforms",
+            self._api_platforms, ["GET"],
+            "可选的平台实例（设置里下拉用）"
+        )
+        self.context.register_web_api(
+            "/astrbot_plugin_majsoul_matchreport/api/groups/status",
+            self._api_groups_status, ["GET"],
+            "检查监控里的群还在不在"
+        )
+        self.context.register_web_api(
+            "/astrbot_plugin_majsoul_matchreport/api/group_purge",
+            self._api_group_purge, ["POST"],
+            "删除某个群的全部监控"
+        )
+
+    async def _api_platforms(self):
+        """API: 返回 AstrBot 里配置的平台实例，给「设置 → 平台实例」下拉用。"""
+        choices = self._platform_choices()
+        active = self._active_instance_id(choices)
+        return jsonify({"ok": True, "data": {
+            "instances": choices,
+            "active": active,
+            "active_label": instance_label(active) if active else "",
+        }})
+
+    def _monitored_group_ids(self) -> List[str]:
+        """监控里出现过的所有群（玩家绑定的 + 单独设过开关/群名的）。"""
+        gids: List[str] = []
+        for entry in list(self.monitored.values()):
+            if not isinstance(entry, dict):
+                continue
+            for gid in entry.get("group_ids") or []:
+                gid_s = str(gid or "").strip()
+                if gid_s and gid_s not in gids:
+                    gids.append(gid_s)
+        for source in (self.group_settings, self._group_names):
+            for gid in list(source.keys()):
+                gid_s = str(gid or "").strip()
+                if gid_s and gid_s not in gids:
+                    gids.append(gid_s)
+        # 只检查当前平台实例的群：别的机器人的群号在这里是另一套
+        active = active_instance_id()
+        return [g for g in gids if (instance_for_group(g) or active) == active]
+
+    async def _onebot_group_list(self, platform: Any) -> Optional[Dict[str, str]]:
+        """向 OneBot 平台要一次群列表：{群号: 群名}；拿不到返回 None。"""
+        client = None
+        try:
+            getter = getattr(platform, "get_client", None)
+            client = getter() if callable(getter) else getattr(platform, "client", None)
+        except Exception:  # noqa: BLE001
+            client = None
+        if client is None or not hasattr(client, "call_action"):
+            return None
+        try:
+            groups = await client.call_action("get_group_list")
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[MajsoulMonitor] 拉取 OneBot 群列表失败: {exc}")
+            return None
+        result: Dict[str, str] = {}
+        for item in groups or []:
+            gid = str(notice_field(item, "group_id") or "").strip()
+            if not gid:
+                continue
+            result[gid] = str(notice_field(item, "group_name") or "").strip()
+        return result
+
+    async def _group_alive_map(self, force: bool = False) -> Dict[str, Dict[str, Any]]:
+        """检查每个监控群还在不在：{gid: {left: True/False/None, name, at}}。
+
+        left 为 None 表示查不到（平台没有这个接口，或机器人没权限）。结果缓存
+        几分钟，避免每次打开页面都把所有群问一遍。
+        """
+        now = time.time()
+        ttl = self._GROUP_ALIVE_TTL
+        result: Dict[str, Dict[str, Any]] = {}
+        to_check: List[str] = []
+        for gid in self._monitored_group_ids():
+            cached = self._group_alive_cache.get(gid) or {}
+            if not force and now - float(cached.get("at") or 0) < ttl and "left" in cached:
+                result[gid] = cached
+            else:
+                to_check.append(gid)
+        if not to_check:
+            return result
+
+        by_instance: Dict[str, List[str]] = {}
+        for gid in to_check:
+            by_instance.setdefault(instance_for_group(gid) or active_instance_id(), []).append(gid)
+        left_map: Dict[str, Optional[bool]] = {gid: None for gid in to_check}
+        name_map: Dict[str, str] = {}
+        for inst, gids in by_instance.items():
+            platform = self._find_platform(platform_id=inst) if inst else None
+            if platform is None:
+                continue
+            name, _pid = self._platform_meta(platform)
+            if name == "aiocqhttp":
+                live = await self._onebot_group_list(platform)
+                if live is None:
+                    continue
+                for gid in gids:
+                    left_map[gid] = gid not in live
+                    if live.get(gid):
+                        name_map[gid] = live[gid]
+            elif name in self.QQ_OFFICIAL_PLATFORM_NAMES:
+                for gid in gids:
+                    payload, err = await self._qq_official_request_ex(
+                        platform, "GET", "/v2/groups/{group_openid}/bot_state",
+                        {"group_openid": gid},
+                    )
+                    code = payload.get("code") if isinstance(payload, dict) else None
+                    if payload and not code:
+                        left_map[gid] = False  # 拿到机器人群内状态，说明还在群里
+                    else:
+                        msg = ""
+                        if isinstance(payload, dict):
+                            msg = str(payload.get("message") or payload.get("msg") or "")
+                        verdict = self._qq_official_left_error(err or msg or (str(code) if code else ""))
+                        # 只有明确的「不在群里」才标已退出；没权限（11253）等一律按未知处理
+                        if verdict is True:
+                            left_map[gid] = True
+                    await asyncio.sleep(0.1)  # 该接口 30 QPM，逐个问别打满
+        for gid in to_check:
+            entry = {
+                "left": left_map.get(gid),
+                "at": now,
+                "name": name_map.get(gid) or self._group_display_name(gid),
+            }
+            self._group_alive_cache[gid] = entry
+            result[gid] = entry
+            if name_map.get(gid):
+                cached = self._group_names.get(gid) or {}
+                if cached.get("name") != name_map[gid]:
+                    self._group_names[gid] = {"name": name_map[gid], "at": now}
+        if name_map:
+            try:
+                save_group_names(self._group_names)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"[MajsoulMonitor] 保存群名失败: {exc}")
+        return result
+
+    async def _api_groups_status(self):
+        """API: 「按群聊」页进来时检查一次，返回每个群是否还在。"""
+        force = str(request.args.get("force") or "").strip() not in ("", "0", "false")
+        try:
+            alive = await self._group_alive_map(force=force)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[MajsoulMonitor] 检查群状态失败: {exc}", exc_info=True)
+            return jsonify({"ok": False, "message": f"检查失败: {exc}"})
+        data = {
+            gid: {
+                "left": info.get("left"),
+                "name": info.get("name") or "",
+                "label": instance_label(instance_for_group(gid) or active_instance_id()),
+            }
+            for gid, info in alive.items()
+        }
+        left_count = sum(1 for item in data.values() if item["left"] is True)
+        return jsonify({"ok": True, "data": data, "left_count": left_count})
+
+    async def _api_group_purge(self):
+        """API: 删除某个群的全部监控（玩家、群开关、群名缓存一起清）。"""
+        data = await request.get_json(silent=True) or {}
+        group_id = str(data.get("group_id") or "").strip()
+        if not group_id:
+            return jsonify({"ok": False, "message": "缺少群号"})
+        removed: List[str] = []
+        for nickname, info in list(self.monitored.items()):
+            if not isinstance(info, dict):
+                continue
+            gids = [str(g) for g in (info.get("group_ids") or [])]
+            if group_id not in gids:
+                continue
+            rest = [g for g in gids if g != group_id]
+            if not rest:
+                self.monitored.pop(nickname, None)
+            else:
+                info["group_ids"] = rest
+                mapping = info.get("group_added_at")
+                if isinstance(mapping, dict):
+                    info["group_added_at"] = {g: v for g, v in mapping.items() if g != group_id}
+            removed.append(nickname)
+        if removed:
+            save_monitored(self.monitored)
+        if self.group_settings.pop(group_id, None) is not None:
+            try:
+                save_group_settings(self.group_settings)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[MajsoulMonitor] 保存群播报设置失败: {exc}")
+        if self._group_names.pop(group_id, None) is not None:
+            try:
+                save_group_names(self._group_names)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[MajsoulMonitor] 保存群名缓存失败: {exc}")
+        self._group_alive_cache.pop(group_id, None)
+        unbind_group_instance(group_id)
+        self._write_query_log(
+            "SYSTEM", "删除本群监控",
+            f"群 {group_id}：删除 {len(removed)} 个玩家（{','.join(removed) if removed else '无'}）",
+            "INFO",
+        )
+        logger.info(f"[MajsoulMonitor] 删除群 {self._log_group_names(group_id)} 的全部监控，共 {len(removed)} 人")
+        return jsonify({
+            "ok": True,
+            "message": f"已删除该群的 {len(removed)} 个监控",
+            "data": {"group_id": group_id, "removed": removed},
+        })
 
     async def _api_monitor_status(self):
         """API: 返回对局监控状态（连接、监控人数、正在对局的玩家）"""
@@ -3346,7 +4183,17 @@ class MajsoulMonitorPlugin(Star):
             logger.debug(f"[MajsoulMonitor] 补充群名失败（不影响列表）：{exc}")
         broadcast = self._monitor.broadcast_snapshot() if self._monitor is not None else {}
         counts = broadcast.get("counts") or {}
-        for nick, info in self.monitored.items():
+        active_inst = active_instance_id()
+        for nick, info_raw in self.monitored.items():
+            info = info_raw
+            raw_gids = [str(g) for g in (info_raw.get("group_ids") or [])]
+            if raw_gids:
+                # 只显示当前平台实例的群：不同机器人对同一个群拿到的群号不一样
+                visible = [g for g in raw_gids if (instance_for_group(g) or active_inst) == active_inst]
+                if not visible:
+                    continue
+                info = dict(info_raw)
+                info["group_ids"] = visible
             ts = info.get("latest_ts", 0)
             played_at = int(info.get("last_played_at", 0) or 0)
             added_at = int(info.get("added_at", 0) or 0)
@@ -3401,6 +4248,7 @@ class MajsoulMonitorPlugin(Star):
         # 顺便记下具体是哪几个群，右键点数字时列出来
         monitor_groups: Dict[int, int] = {}
         monitor_group_ids: Dict[int, List[str]] = {}
+        active_inst = active_instance_id()
         for entry in self.monitored.values():
             aid_mon = int(entry.get("account_id") or entry.get("player_id") or 0)
             if not aid_mon:
@@ -3409,6 +4257,8 @@ class MajsoulMonitorPlugin(Star):
                 groups = self._monitored_groups(entry)
             except Exception:
                 groups = []
+            # 只算当前平台实例的群：不同机器人对同一个群拿到的群号不一样
+            groups = [g for g in groups if (instance_for_group(g) or active_inst) == active_inst]
             if groups:
                 monitor_groups[aid_mon] = len(groups)
                 monitor_group_ids[aid_mon] = groups
@@ -3568,7 +4418,7 @@ class MajsoulMonitorPlugin(Star):
                     "SYSTEM", "删除群监控",
                     f"{nickname} 群 {group_id}，剩余 {','.join(gids)}", "INFO",
                 )
-                logger.info(f"[MajsoulMonitor] 删除群监控: {nickname} 群 {group_id}")
+                logger.info(f"[MajsoulMonitor] 删除群监控: {nickname} 群 {self._log_group_names(group_id)}")
                 return jsonify({"ok": True, "message": f"已删除 {nickname} 在群 {group_id} 的监控"})
         account_id = int(info.get("account_id") or info.get("player_id") or 0)
         del self.monitored[nickname]
@@ -3668,6 +4518,9 @@ class MajsoulMonitorPlugin(Star):
                 gids.append(part)
         info = self.monitored[nickname]
         info["group_ids"] = gids
+        # 网页上加的群归到「设置」里选中的平台实例，发消息时才找得到对应的 bot
+        for gid in gids:
+            bind_group_instance(gid, active_instance_id())
         # 新加的群从当前时间开始算监控时长；被删掉的群清掉单独的监控时间
         mapping = info.get("group_added_at")
         mapping = dict(mapping) if isinstance(mapping, dict) else {}
@@ -3682,7 +4535,7 @@ class MajsoulMonitorPlugin(Star):
             f"{nickname} -> {','.join(gids) if gids else '未绑定'}",
             "INFO",
         )
-        logger.info(f"[MajsoulMonitor] {nickname} 绑定群号改为 {gids}")
+        logger.info(f"[MajsoulMonitor] {nickname} 绑定群改为 {self._log_group_names('、'.join(str(x) for x in gids))}")
         return jsonify({"ok": True, "message": "群号已更新", "data": {"group_ids": gids}})
 
     async def _api_add_monitored(self):
@@ -3714,6 +4567,8 @@ class MajsoulMonitorPlugin(Star):
         gids = list(entry.get("group_ids", []))
         if group_id and group_id not in gids:
             gids.append(group_id)
+        if group_id:
+            bind_group_instance(group_id, active_instance_id())
         now_ts = int(time.time())
         if group_id:
             mapping = entry.get("group_added_at")
@@ -3801,20 +4656,22 @@ class MajsoulMonitorPlugin(Star):
             for kind, val in settings.items():
                 if kind not in BROADCAST_KINDS:
                     continue
-                if self._set_group_setting(group_id, kind, bool(val)):
-                    changed.append(BROADCAST_LABELS[kind])
+                on = bool(val)
+                if self._set_group_setting(group_id, kind, on):
+                    changed.append(f"{BROADCAST_LABELS[kind]}{'开启' if on else '关闭'}")
         else:
             kind = str(data.get("kind") or "").strip()
             if kind not in BROADCAST_KINDS:
                 return jsonify({"ok": False, "message": "缺少 kind 或 settings"})
-            if self._set_group_setting(group_id, kind, bool(data.get("enabled"))):
-                changed.append(BROADCAST_LABELS[kind])
+            on = bool(data.get("enabled"))
+            if self._set_group_setting(group_id, kind, on):
+                changed.append(f"{BROADCAST_LABELS[kind]}{'开启' if on else '关闭'}")
         current = self._group_settings_of(group_id)
         if changed:
-            self._write_query_log("SYSTEM", "群播报设置", f"群 {group_id}：{'、'.join(changed)}", "INFO")
+            self._write_query_log("SYSTEM", "群播报设置", f"群 {self._log_group_names(group_id)}：{'、'.join(changed)}", "INFO")
             return jsonify({
                 "ok": True,
-                "message": f"群 {group_id} 的{'、'.join(changed)}已更新",
+                "message": f"群 {self._log_group_names(group_id)} 的{'、'.join(changed)}已更新",
                 "data": {"group_id": group_id, "settings": current},
             })
         return jsonify({
@@ -3828,7 +4685,7 @@ class MajsoulMonitorPlugin(Star):
             "enabled": bool(self.config.get("enabled", True)),
             "poll_interval": int(self.config.get("poll_interval", 120)),
             "friend_poll_interval": int(self.config.get("friend_poll_interval", 30)),
-            "nonfriend_daily_limit": int(self.config.get("nonfriend_daily_limit", 2)),
+            "nonfriend_daily_limit": self._cfg_int("nonfriend_daily_limit", NF_DAILY_LIMIT_DEFAULT),
             "monitor_valid_value": int(self.config.get("monitor_valid_value", MONITOR_VALID_DEFAULT_VALUE)),
             "monitor_valid_unit": str(self.config.get("monitor_valid_unit", MONITOR_VALID_DEFAULT_UNIT)),
             "monitor_three_player": bool(self.config.get("monitor_three_player", True)),
@@ -3838,6 +4695,12 @@ class MajsoulMonitorPlugin(Star):
             "auto_approve_friends": bool(self.config.get("auto_approve_friends", True)),
             "log_retain_days": self._log_retain_days(),
             "admins_id": list(self.config.get("admins_id", [])),
+            "platform_instance_id": str(
+                load_active_instance_pref()
+                or self.config.get("platform_instance_id")
+                or self.config.get("qq_official_platform_id")
+                or ""
+            ),
             "api_nodes": list(_API_NODES),
             "cmd_add_name": self.config.get("cmd_add_name", DEFAULT_CMD_ADD),
             "cmd_remove_name": self.config.get("cmd_remove_name", DEFAULT_CMD_REMOVE),
@@ -3867,6 +4730,7 @@ class MajsoulMonitorPlugin(Star):
             "auto_approve_friends": "自动同意好友申请",
             "log_retain_days": "日志保存时间",
             "admins_id": "额外授权的管理员",
+            "platform_instance_id": "当前平台实例",
             "api_nodes": "牌谱屋查询节点",
             "cmd_add_name": "新增指令名",
             "cmd_remove_name": "删除指令名",
@@ -3879,6 +4743,38 @@ class MajsoulMonitorPlugin(Star):
             "cmd_contest_name": "比赛播报指令名",
         }
         return "、".join(labels.get(field, field) for field in fields)
+
+    @staticmethod
+    def _format_config_value(field: str, value: Any) -> str:
+        """把配置值格式化成日志里能直接看懂的样子。"""
+        if isinstance(value, bool):
+            return "开启" if value else "关闭"
+        if isinstance(value, (list, tuple)):
+            items = [str(v).strip() for v in value if str(v).strip()]
+            return "、".join(items) if items else "空"
+        if field == "monitor_valid_unit":
+            return {"day": "天", "week": "周", "month": "个月", "forever": "不限制"}.get(str(value), str(value))
+        if field == "nonfriend_daily_limit":
+            try:
+                num = int(str(value).strip())
+            except (TypeError, ValueError):
+                return str(value)
+            if num < 0:
+                return "不限制"
+            return "关闭" if num == 0 else f"{num} 次/天"
+        if field == "platform_instance_id":
+            raw = str(value).strip()
+            return _INSTANCE_LABELS.get(raw) or raw or "未选择"
+        return str(value)
+
+    def _config_change_summary(self, fields: List[str], values: Dict[str, Any]) -> str:
+        """「变更项: 非好友轮询间隔=300、三麻播报默认开关=开启」这样的摘要。"""
+        parts = []
+        for field in fields:
+            label = self._field_labels([field])
+            value = values.get(field, self.config.get(field))
+            parts.append(f"{label}={self._format_config_value(field, value)}")
+        return "、".join(parts)
 
     async def _api_save_config(self):
         """API: 保存插件配置（含牌谱屋 API 节点）"""
@@ -3905,10 +4801,13 @@ class MajsoulMonitorPlugin(Star):
                 changed = True
                 changed_fields.append("friend_poll_interval")
         if "nonfriend_daily_limit" in data:
-            val = int(data["nonfriend_daily_limit"])
+            try:
+                val = int(str(data["nonfriend_daily_limit"]).strip())
+            except (TypeError, ValueError):
+                val = NF_DAILY_LIMIT_DEFAULT
             # -1 = 无限制，其余只接受 0~10
             val = -1 if val < 0 else min(10, val)
-            if val != int(self.config.get("nonfriend_daily_limit", 2)):
+            if val != self._cfg_int("nonfriend_daily_limit", NF_DAILY_LIMIT_DEFAULT):
                 self.config["nonfriend_daily_limit"] = val
                 changed = True
                 changed_fields.append("nonfriend_daily_limit")
@@ -3983,6 +4882,24 @@ class MajsoulMonitorPlugin(Star):
                 self.config["admins_id"] = val
                 changed = True
                 changed_fields.append("admins_id")
+        if "platform_instance_id" in data:
+            val = str(data["platform_instance_id"] or "").strip()
+            # 空值一律忽略：页面还没拉到平台实例列表时可能提交空串，
+            # 照单全收会把用户选好的机器人清掉，下次打开就退回到第一个实例（OneBot）
+            if val and val != str(self.config.get("platform_instance_id") or ""):
+                self.config["platform_instance_id"] = val
+                self.config.pop("qq_official_platform_id", None)
+                changed = True
+                changed_fields.append("platform_instance_id")
+                save_active_instance_pref(val)
+                # 换了平台实例就等于换了一套数据目录，立刻重新读一遍
+                try:
+                    self._setup_instance_context()
+                    self.monitored = load_monitored()
+                    self.group_settings = load_group_settings()
+                    self._group_names = load_group_names()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"[MajsoulMonitor] 切换平台实例后重载数据失败: {exc}")
         if "api_nodes" in data:
             nodes = [str(n).strip().rstrip("/") for n in data["api_nodes"] if str(n).strip()]
             if nodes and nodes != list(_API_NODES):
@@ -4043,6 +4960,8 @@ class MajsoulMonitorPlugin(Star):
             cmd_names.append(str(self.config.get(key, BROADCAST_CMD_DEFAULTS[kind])))
         if len(set(cmd_names)) != len(cmd_names):
             return jsonify({"ok": False, "message": "指令名不能重复"})
+        # 没变更时也要能正常回「无变更」，所以这里先把提示语准备好
+        purge_note = f"，已删除 {purged} 个超期日志" if purged else ""
         if changed:
             try:
                 cfg_path = _plugin_config_path()
@@ -4052,11 +4971,12 @@ class MajsoulMonitorPlugin(Star):
                     existing = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
                 # 四个播报指令固定只允许群管理员使用，旧的 admin_only 开关已废弃
                 existing.pop("admin_only", None)
+                existing.pop("qq_official_platform_id", None)
                 existing.update({
                     "enabled": bool(self.config.get("enabled", True)),
                     "poll_interval": int(self.config.get("poll_interval", 120)),
                     "friend_poll_interval": int(self.config.get("friend_poll_interval", 30)),
-                    "nonfriend_daily_limit": int(self.config.get("nonfriend_daily_limit", 2)),
+                    "nonfriend_daily_limit": self._cfg_int("nonfriend_daily_limit", NF_DAILY_LIMIT_DEFAULT),
                     "monitor_valid_value": int(self.config.get("monitor_valid_value", MONITOR_VALID_DEFAULT_VALUE)),
                     "monitor_valid_unit": str(self.config.get("monitor_valid_unit", MONITOR_VALID_DEFAULT_UNIT)),
                     "monitor_three_player": bool(self.config.get("monitor_three_player", True)),
@@ -4078,13 +4998,24 @@ class MajsoulMonitorPlugin(Star):
                     "cmd_contest_name": str(self.config.get("cmd_contest_name", DEFAULT_CMD_CONTEST)),
                 })
                 cfg_path.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
-                logger.info(f"[MajsoulMonitor] 配置已保存，变更项: {self._field_labels(changed_fields)}")
-                self._write_query_log("SYSTEM", "配置保存", f"变更项: {self._field_labels(changed_fields)}", level="INFO")
+                # 页面专属设置另外存一份，AstrBot 重写配置表单时不会把它丢掉
+                try:
+                    save_ui_settings({
+                        "api_nodes": list(_API_NODES),
+                        "platform_instance_id": str(self.config.get("platform_instance_id") or ""),
+                    })
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"[MajsoulMonitor] 保存插件页面设置失败: {exc}")
+                summary = self._config_change_summary(
+                    changed_fields,
+                    dict(existing, platform_instance_id=str(load_active_instance_pref() or "")),
+                )
+                logger.info(f"[MajsoulMonitor] 配置已保存，变更项: {summary}")
+                self._write_query_log("SYSTEM", "配置保存", f"变更项: {summary}", level="INFO")
             except Exception as e:
                 logger.error(f"[MajsoulMonitor] 保存配置失败: {e}", exc_info=True)
                 return jsonify({"ok": False, "message": f"保存失败: {e}"})
             # 只有启用/禁用才需要真正起停监控；其余设置一律热更新，不重连、不重新登录
-            purge_note = f"，已删除 {purged} 个超期日志" if purged else ""
             if "enabled" in changed_fields:
                 if self._monitor is not None:
                     stop_reason = (
@@ -4123,7 +5054,7 @@ class MajsoulMonitorPlugin(Star):
                         monitor_three_player=bool(self.config.get("monitor_three_player", True)),
                         monitor_east=bool(self.config.get("monitor_east", True)),
                         auto_approve_friends=bool(self.config.get("auto_approve_friends", True)),
-                        nonfriend_daily_limit=int(self.config.get("nonfriend_daily_limit", 2)),
+                        nonfriend_daily_limit=self._cfg_int("nonfriend_daily_limit", NF_DAILY_LIMIT_DEFAULT),
                         daily_limit=int(self.config.get("daily_paipu_limit", 200)),
                         search_urls=self._search_urls(),
                     )
@@ -4249,6 +5180,31 @@ class MajsoulMonitorPlugin(Star):
         log_dir.mkdir(parents=True, exist_ok=True)
         return log_dir
 
+    def _log_group_names(self, text: str) -> str:
+        """把日志文本里的群号 / 群 openid 换成群名，认不出来的保持原样。"""
+        if not text:
+            return text
+        raw = str(text)
+        try:
+            mapping = {}
+            for gid, info in (self._group_names or {}).items():
+                name = str((info or {}).get("name") or "").strip()
+                if name:
+                    mapping[str(gid)] = name
+        except Exception:  # noqa: BLE001
+            return raw
+        if not mapping:
+            return raw
+
+        def _repl(match):
+            token = match.group(1)
+            return mapping.get(token, token)
+
+        try:
+            return self._LOG_GROUP_ID_RE.sub(_repl, raw)
+        except Exception:  # noqa: BLE001
+            return raw
+
     def _write_query_log(self, nickname: str, status: str, detail: str = "", level: str = "INFO"):
         """写入当日查询日志（结构化格式，含级别标签）"""
         log_dir = self._get_log_dir()
@@ -4256,6 +5212,9 @@ class MajsoulMonitorPlugin(Star):
         log_file = log_dir / f"{today}.log"
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         level = level.upper() if level else "INFO"
+        # 日志里一律显示群名，不写群号 / group_openid
+        status = self._log_group_names(status)
+        detail = self._log_group_names(detail)
         line = f"[{ts}] [{level}] [{nickname}] {status}"
         if detail:
             line += f" | {detail}"
@@ -4300,15 +5259,6 @@ class MajsoulMonitorPlugin(Star):
 
     async def terminate(self):
         self._running = False
-        if self._group_watchdog_task is not None:
-            self._group_watchdog_task.cancel()
-            try:
-                await self._group_watchdog_task
-            except asyncio.CancelledError:
-                pass
-            except Exception:
-                pass
-            self._group_watchdog_task = None
         if self._task:
             self._task.cancel()
             try:
@@ -5052,14 +6002,12 @@ class MajsoulMonitorPlugin(Star):
             save_monitored(self.monitored)
 
         # 按群分组：同一个群里同桌的玩家合并成一条播报，别的群各发各的
+        # （`_monitored_groups` 只给当前机器人名下的群，别的机器人的群不参与播报）
         group_players: Dict[str, List[Dict]] = {}
         for p in players:
             entry = p["entry"]
-            for gid in entry.get("group_ids", []):
-                gid_s = str(gid or "").strip()
-                if not gid_s or p in group_players.get(gid_s, []):
-                    continue
-                if self._group_expired(entry, gid_s):
+            for gid_s in self._monitored_groups(entry):
+                if p in group_players.get(gid_s, []):
                     continue
                 # 该群没开这一类的播报就不发到它那里
                 if unranked in ("friend", "contest"):
@@ -5195,6 +6143,8 @@ class MajsoulMonitorPlugin(Star):
 
             label = "、".join(str(p["nickname"]) for p in group_list)
             await self._send_notification(message, [gid_s])
+            # 群名：QQ 官方群没有 get_group()，写日志前补一次接口查询
+            await self._ensure_group_name(group_id=gid_s)
             paipu_note = self._paipu_problem_note(raw)
             self._write_query_log(
                 label,
@@ -5229,7 +6179,7 @@ class MajsoulMonitorPlugin(Star):
                         )
                         await asyncio.sleep(0.3)
                 except Exception as exc:
-                    logger.warning(f"[MajsoulMonitor] 追加播报失败 {label} 到群 {gid_s}: {exc}")
+                    logger.warning(f"[MajsoulMonitor] 追加播报失败 {label} 到群 {self._log_group_names(gid_s)}: {exc}")
                 await asyncio.sleep(0.3)
 
     async def _resolve_monitored_player(self, nickname: str, allow_id: bool = True) -> Optional[Dict]:
@@ -5304,40 +6254,526 @@ class MajsoulMonitorPlugin(Star):
         logger.warning(f"[MajsoulMonitor] 构造图片消息失败: {last_error}")
         return None
 
+    # ── 平台适配：OneBot 群号 / QQ 官方机器人 group_openid ──────────────
+    QQ_OFFICIAL_PLATFORM_NAMES = ("qq_official", "qq_official_webhook")
+    QQ_OFFICIAL_TEXT_LIMIT = 1800
+    # 「按群聊」页的存活检查结果缓存多久（秒）：点进页面时最多问一遍平台
+    _GROUP_ALIVE_TTL = 120
+    # 日志里出现的群号 / group_openid（纯数字群号或 32 位十六进制），写日志前统一换成群名
+    _LOG_GROUP_ID_RE = re.compile(r"(?<![0-9A-Za-z])([0-9]{5,20}|[0-9A-Fa-f]{28,40})(?![0-9A-Za-z])")
+
+    def _platform_insts(self) -> List[Any]:
+        try:
+            insts = getattr(getattr(self.context, "platform_manager", None), "platform_insts", None)
+            return list(insts or [])
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[MajsoulMonitor] 读取平台实例失败: {exc}")
+            return []
+
+    @staticmethod
+    def _platform_meta(platform: Any) -> Tuple[str, str]:
+        try:
+            meta = platform.meta()
+            return str(getattr(meta, "name", "") or ""), str(getattr(meta, "id", "") or "")
+        except Exception:  # noqa: BLE001
+            return "", ""
+
+    def _find_platform(self, names: Tuple[str, ...] = (), platform_id: str = "") -> Optional[Any]:
+        for platform in self._platform_insts():
+            name, pid = self._platform_meta(platform)
+            if platform_id:
+                if pid == platform_id:
+                    return platform
+                continue
+            if name in names:
+                return platform
+        return None
+
+    def _qq_official_platform(self) -> Optional[Any]:
+        """找到要用来发 QQ 官方群消息的平台实例。"""
+        configured = str(
+            load_active_instance_pref()
+            or self.config.get("platform_instance_id")
+            or self.config.get("qq_official_platform_id")
+            or ""
+        ).strip()
+        if configured:
+            platform = self._find_platform(platform_id=configured)
+            if platform is not None and self._platform_meta(platform)[0] in self.QQ_OFFICIAL_PLATFORM_NAMES:
+                return platform
+        active = self._find_platform(platform_id=active_instance_id())
+        if active is not None and self._platform_meta(active)[0] in self.QQ_OFFICIAL_PLATFORM_NAMES:
+            return active
+        return self._find_platform(self.QQ_OFFICIAL_PLATFORM_NAMES)
+
+    def _is_qq_official_group(self, group_id: str) -> bool:
+        """群号是纯数字（OneBot）；QQ 官方群的 group_openid 是不透明字符串。"""
+        gid = str(group_id or "").strip()
+        return bool(gid) and ":" not in gid and not gid.isdigit()
+
+    def _is_qq_official_event(self, event: Any) -> bool:
+        name = ""
+        try:
+            name = str(getattr(getattr(event, "platform_meta", None), "name", "") or "")
+        except Exception:  # noqa: BLE001
+            name = ""
+        if not name:
+            try:
+                name = str(event.get_platform_name() or "")
+            except Exception:  # noqa: BLE001
+                name = ""
+        return name in self.QQ_OFFICIAL_PLATFORM_NAMES
+
+    # ── 平台实例：每个 bot 一套监控数据 ─────────────────────────
+    def _configured_platforms(self) -> List[Dict[str, Any]]:
+        """AstrBot 配置里的平台条目（含未启用的）：停用的机器人也要能选。"""
+        getter = getattr(self.context, "get_config", None)
+        if not callable(getter):
+            return []
+        try:
+            cfg = getter()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[MajsoulMonitor] 读取 AstrBot 平台配置失败: {exc}")
+            return []
+        items = None
+        if isinstance(cfg, dict):
+            items = cfg.get("platform")
+        if items is None:
+            try:
+                items = cfg["platform"]
+            except Exception:  # noqa: BLE001
+                return []
+        if not isinstance(items, list):
+            return []
+        result: List[Dict[str, Any]] = []
+        for item in items:
+            if isinstance(item, dict) and str(item.get("id") or "").strip():
+                result.append(item)
+        return result
+
+    @staticmethod
+    def _platform_label(name: str, cfg: Dict[str, Any], pid: str) -> str:
+        if name == "aiocqhttp":
+            return "OneBot"
+        bot_name = str(cfg.get("name") or cfg.get("appid") or pid).strip()
+        return f"QQ官方机器人 {bot_name}"
+
+    def _onebot_shared_id(self) -> str:
+        """所有 OneBot（aiocqhttp）连接共用一套数据，用第一个的可作为目录名。"""
+        for platform in self._platform_insts():
+            name, pid = self._platform_meta(platform)
+            if name == "aiocqhttp" and pid:
+                return pid
+        for item in self._configured_platforms():
+            pid = str(item.get("id") or "").strip()
+            if str(item.get("type") or "").strip() == "aiocqhttp" and pid:
+                return pid
+        return ""
+
+    def _platform_choices(self) -> List[Dict[str, str]]:
+        """AstrBot 里配置好的平台实例，给「设置 → 平台实例」下拉用。
+
+        OneBot（aiocqhttp）的群号就是 QQ 群号，跟连的是哪个 OneBot 连接无关，
+        所以所有 OneBot 只占一个「OneBot」选项、共用一套数据；QQ 官方机器人
+        的群 openid 按 bot 分配，必须一个机器人一套。
+        """
+        choices: List[Dict[str, str]] = []
+        seen: Dict[str, int] = {}
+        onebot_id = self._onebot_shared_id()
+        for platform in self._platform_insts():
+            name, pid = self._platform_meta(platform)
+            if not pid:
+                continue
+            # 只列能收群消息的平台（webchat 之类的不参与监控，别塞进下拉）
+            if name != "aiocqhttp" and name not in self.QQ_OFFICIAL_PLATFORM_NAMES:
+                continue
+            if name == "aiocqhttp" and onebot_id and pid != onebot_id:
+                seen[pid] = -1  # 第二个起的 OneBot 合并进第一个，不单独占位
+                continue
+            cfg = getattr(platform, "config", None)
+            if not isinstance(cfg, dict):
+                cfg = {}
+            seen[pid] = len(choices)
+            choices.append({"id": pid, "type": name, "label": self._platform_label(name, cfg, pid)})
+        # 配置里存在但没跑起来的（被停用的）也列出来，否则用户选不到、数据也看不见
+        for item in self._configured_platforms():
+            pid = str(item.get("id") or "").strip()
+            name = str(item.get("type") or "").strip()
+            if not pid or pid in seen:
+                continue
+            if name != "aiocqhttp" and name not in self.QQ_OFFICIAL_PLATFORM_NAMES:
+                continue
+            if name == "aiocqhttp" and onebot_id and pid != onebot_id:
+                seen[pid] = -1
+                continue
+            seen[pid] = len(choices)
+            label = self._platform_label(name, item, pid)
+            suffix = "" if item.get("enable", True) else "（未启用）"
+            choices.append({"id": pid, "type": name, "label": label + suffix})
+        # 选中的实例如果连配置里都没有了，也留在下拉里
+        configured = str(
+            load_active_instance_pref()
+            or self.config.get("platform_instance_id")
+            or self.config.get("qq_official_platform_id")
+            or ""
+        ).strip() or load_active_instance_pref()
+        if configured and configured not in seen:
+            label = instance_label(configured) or configured
+            choices.append({"id": configured, "type": "offline", "label": f"{label}（未找到配置）"})
+        # 同类型的实例重名时补上实例 ID，下拉里才分得清
+        counts: Dict[str, int] = {}
+        for choice in choices:
+            counts[choice["label"]] = counts.get(choice["label"], 0) + 1
+        for choice in choices:
+            if counts.get(choice["label"], 0) > 1:
+                choice["label"] = f"{choice['label']}（{choice['id']}）"
+        return choices
+
+    def _active_instance_id(self, choices: Optional[List[Dict[str, str]]] = None) -> str:
+        """当前用哪个平台实例：设置里选的 > 第一个 OneBot > 第一个 QQ 官方实例。"""
+        choices = choices if choices is not None else self._platform_choices()
+        ids = [c["id"] for c in choices]
+        configured = str(
+            load_active_instance_pref()
+            or self.config.get("platform_instance_id")
+            or self.config.get("qq_official_platform_id")
+            or ""
+        ).strip() or load_active_instance_pref()
+        if configured and configured in ids:
+            return configured
+        for choice in choices:
+            if choice["type"] == "aiocqhttp":
+                return choice["id"]
+        for choice in choices:
+            if choice["type"] in self.QQ_OFFICIAL_PLATFORM_NAMES:
+                return choice["id"]
+        return ids[0] if ids else ""
+
+    def _setup_instance_context(self) -> None:
+        """把平台实例列表交给存储层：数据目录、群归属都按实例分开。"""
+        choices = self._platform_choices()
+        active = self._active_instance_id(choices)
+        onebot = next((c["id"] for c in choices if c["type"] == "aiocqhttp"), "")
+        set_instance_context(active, onebot, {c["id"]: c["label"] for c in choices})
+        labels = "、".join(c["label"] for c in choices) or "未配置平台实例"
+        logger.info(
+            f"[MajsoulMonitor] 平台实例：{labels}，当前使用 "
+            f"{instance_label(active) or '默认实例'}"
+        )
+        try:
+            if active and not self._instance_enabled(active):
+                logger.warning(
+                    f"[MajsoulMonitor] 选中的平台实例「{instance_label(active) or active}」没有在 AstrBot 里启用，"
+                    "插件暂停收发消息（不收指令、不播报）；启用后在插件管理页重新选择即可恢复"
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[MajsoulMonitor] 检查实例启用状态失败: {exc}")
+
+    # ── 唯一性：只有选中的平台实例能收发消息 ─────────────────────
+    def _instance_type(self, instance_id: str) -> str:
+        """实例对应的平台类型（aiocqhttp / qq_official …）。"""
+        iid = str(instance_id or "").strip()
+        if not iid:
+            return ""
+        for platform in self._platform_insts():
+            name, pid = self._platform_meta(platform)
+            if pid == iid:
+                return str(name or "")
+        for item in self._configured_platforms():
+            if str(item.get("id") or "").strip() == iid:
+                return str(item.get("type") or "").strip()
+        return ""
+
+    def _instance_enabled(self, instance_id: str) -> bool:
+        """这个实例是不是「已启用」：在运行，或配置里 enable 为真。"""
+        iid = str(instance_id or "").strip()
+        if not iid:
+            return False
+        for platform in self._platform_insts():
+            _name, pid = self._platform_meta(platform)
+            if pid == iid:
+                return True
+        # OneBot 共用一套数据：只要有任意一个 OneBot 连接在跑，就算启用
+        if self._instance_type(iid) == "aiocqhttp":
+            return any(
+                self._platform_meta(platform)[0] == "aiocqhttp"
+                for platform in self._platform_insts()
+            )
+        for item in self._configured_platforms():
+            if str(item.get("id") or "").strip() == iid:
+                return bool(item.get("enable", True))
+        return False
+
+    def _plugin_active(self) -> bool:
+        """选中的实例没启用时，插件整体停摆：不收指令、不发播报。"""
+        active = active_instance_id()
+        if not active:
+            return True  # 还没识别出任何实例时不额外限制
+        return self._instance_enabled(active)
+
+    def _is_active_instance_event(self, event: Any) -> bool:
+        """只处理「选中实例」收到的消息；其它机器人的消息一律不理。"""
+        if not self._plugin_active():
+            return False
+        active = active_instance_id()
+        if not active:
+            return True
+        inst = self._event_instance_id(event)
+        return not inst or inst == active
+
+    @staticmethod
+    def _raw_platform_id(event: Any) -> str:
+        """这条消息实际是哪个平台连接发来的（不合并 OneBot）。"""
+        meta = getattr(event, "platform_meta", None)
+        pid = str(getattr(meta, "id", "") or "") if meta is not None else ""
+        if pid:
+            return pid
+        try:
+            return str(event.get_platform_id() or "")
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _event_instance_id(self, event: Any) -> str:
+        """这条消息该记在哪个数据实例名下（用来记住群属于哪个 bot）。
+
+        OneBot 的群号就是 QQ 群号，跟连的是哪个 OneBot 连接无关，所以全部并到
+        同一个 OneBot 实例；QQ 官方群 openid 按 bot 分配，各记各的。
+        """
+        pid = self._raw_platform_id(event)
+        if not pid:
+            return ""
+        meta = getattr(event, "platform_meta", None)
+        name = str(getattr(meta, "name", "") or "") if meta is not None else ""
+        if not name:
+            platform = self._find_platform(platform_id=pid)
+            if platform is not None:
+                name = str(self._platform_meta(platform)[0] or "")
+        if name == "aiocqhttp":
+            return self._onebot_shared_id() or pid
+        return pid
+
+    @staticmethod
+    def _prepare_qq_official_send(platform: Any, group_id: str) -> None:
+        """把这条消息登记成群主动消息。
+
+        QQ 官方适配器要求会话里存在 scene=group，否则 send_by_session 会直接跳过；
+        同时清掉缓存的上一条 msg_id——那是被动回复用的，播报属于主动消息，
+        带着过期的 msg_id 会触发 40034005/40034128（回复过期/次数超限）。
+        """
+        try:
+            remember = getattr(platform, "remember_session_scene", None)
+            if callable(remember):
+                remember(group_id, "group")
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[MajsoulMonitor] 登记 QQ 官方群会话场景失败: {exc}")
+        try:
+            cache = getattr(platform, "_session_last_message_id", None)
+            if isinstance(cache, dict):
+                cache.pop(group_id, None)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[MajsoulMonitor] 清理 QQ 官方被动回复 msg_id 失败: {exc}")
+
+    def _session_for_group(self, group_id: str) -> Tuple[Optional[str], bool]:
+        """把存下来的群标识翻译成 AstrBot 会话，并说明是不是 QQ 官方群。"""
+        gid = str(group_id or "").strip()
+        if not gid:
+            return None, False
+        if ":" in gid:  # 已经是 unified_msg_origin
+            pid = gid.split(":", 1)[0]
+            platform = self._find_platform(platform_id=pid)
+            official = (
+                platform is not None
+                and self._platform_meta(platform)[0] in self.QQ_OFFICIAL_PLATFORM_NAMES
+            )
+            if official:
+                self._prepare_qq_official_send(platform, gid.rsplit(":", 1)[-1])
+            return gid, official
+        if gid.isdigit():
+            # 多个 OneBot 连接共用一套数据，优先用「最近收到这个群消息」的连接发
+            bound = self._find_platform(platform_id=self._group_event_pid.get(gid, ""))
+            if bound is None:
+                bound = self._find_platform(platform_id=instance_for_group(gid))
+            platform = bound if bound is not None else self._find_platform(("aiocqhttp",))
+            platform_id = self._platform_meta(platform)[1] if platform is not None else "aiocqhttp"
+            return f"{platform_id}:GroupMessage:{gid}", False
+        bound = self._find_platform(platform_id=instance_for_group(gid))
+        if bound is not None and self._platform_meta(bound)[0] in self.QQ_OFFICIAL_PLATFORM_NAMES:
+            platform = bound
+        else:
+            platform = self._qq_official_platform()
+        if platform is None:
+            logger.warning(
+                f"[MajsoulMonitor] 群 {gid} 看起来是 QQ 官方群 openid，但没有可用的 qq_official 平台实例，跳过发送"
+            )
+            return None, True
+        self._prepare_qq_official_send(platform, gid)
+        return f"{self._platform_meta(platform)[1]}:GroupMessage:{gid}", True
+
+    @staticmethod
+    def _mark_plain_chain(chain: Any) -> None:
+        """让 QQ 官方适配器别用 markdown（没申请 markdown 权限会报 304036）。"""
+        try:
+            chain.use_markdown(False)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[MajsoulMonitor] 关闭 markdown 失败: {exc}")
+
+    @classmethod
+    def _strip_urls_for_qq(cls, text: str) -> str:
+        """QQ 官方群消息不允许带 URL（错误码 40054010），把链接改写成文字。"""
+        def _paipu(match: "re.Match[str]") -> str:
+            game_id = extract_paipu_id(match.group(1)) or ""
+            return f"牌谱ID：{game_id}" if game_id else "牌谱ID：（链接已省略）"
+
+        body = re.sub(r"牌谱[:：]\s*(https?://\S+)", _paipu, text or "")
+        return re.sub(r"https?://\S+", "（链接已省略）", body)
+
+    @staticmethod
+    def _split_text(text: str, limit: int) -> List[str]:
+        """按行把长文本切成不超过 limit 的若干段。"""
+        limit = max(200, int(limit or 0))
+        if len(text) <= limit:
+            return [text] if text.strip() else []
+        chunks: List[str] = []
+        current = ""
+        for line in text.splitlines(keepends=True):
+            while len(line) > limit:
+                if current:
+                    chunks.append(current)
+                    current = ""
+                chunks.append(line[:limit])
+                line = line[limit:]
+            if len(current) + len(line) > limit:
+                chunks.append(current)
+                current = ""
+            current += line
+        if current:
+            chunks.append(current)
+        return [chunk for chunk in chunks if chunk.strip()]
+
+    def _cfg_int(self, key: str, default: int) -> int:
+        """读取整数配置：兼容下拉框写入的字符串（如 "-1"）、旧版数字和空值。"""
+        raw = self.config.get(key, default)
+        try:
+            return int(str(raw).strip())
+        except (TypeError, ValueError):
+            return int(default)
+
+    def _qq_official_text_limit(self) -> int:
+        try:
+            limit = int(self.config.get("qq_official_text_limit", self.QQ_OFFICIAL_TEXT_LIMIT))
+        except Exception:  # noqa: BLE001
+            limit = self.QQ_OFFICIAL_TEXT_LIMIT
+        return max(200, limit)
+
+    def _official_reply_text(self, event: Any, text: str) -> str:
+        """被动回复的文本：QQ 官方机器人不能带 URL，也太长的会报 40054007。"""
+        text = str(text or "")
+        if not text:
+            return text
+        try:
+            if not self._is_qq_official_event(event):
+                return text
+        except Exception:  # noqa: BLE001
+            return text
+        limit = self._qq_official_text_limit()
+        cleaned = self._strip_urls_for_qq(text)
+        if len(cleaned) <= limit:
+            return cleaned
+        kept: List[str] = []
+        size = 0
+        for line in cleaned.split("\n"):
+            add = len(line) + (1 if kept else 0)
+            if size + add > limit - 14:
+                break
+            kept.append(line)
+            size += add
+        if not kept:
+            return cleaned[: max(1, limit - 14)] + "\n…（内容过长已截断）"
+        return "\n".join(kept) + "\n…（内容过长已截断）"
+
+    def _reply(self, event: Any, text: str):
+        """构造一条纯文本回复（QQ 官方机器人顺手做 URL 清理和长度截断）。"""
+        self._bind_event_group(event)
+        return event.plain_result(self._official_reply_text(event, text))
+
+    def _bind_event_group(self, event: Any) -> None:
+        """记下这个群属于哪个平台实例：QQ 官方不同 bot 看到的群 openid 不一样。"""
+        try:
+            gid = str(event.get_group_id() or "").strip()
+        except Exception:  # noqa: BLE001
+            return
+        if not gid:
+            return
+        raw_pid = self._raw_platform_id(event)
+        if raw_pid and gid.isdigit():
+            # 记下这个群是哪个 OneBot 连接收到的，播报优先从这个连接发
+            self._group_event_pid[gid] = raw_pid
+        try:
+            bind_group_instance(gid, self._event_instance_id(event) or active_instance_id())
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[MajsoulMonitor] 记录群所属平台实例失败: {exc}")
+
     async def _send_chain(self, components: List[Any], group_ids: List[str]):
-        """把一组消息组件发到群。"""
+        """把一组消息组件发到群（OneBot 群号与 QQ 官方 group_openid 都支持）。"""
+        from astrbot.core.message.components import Plain
         from astrbot.core.message.message_event_result import MessageChain
 
         if not group_ids:
             logger.info("[MajsoulMonitor] 无群号，跳过发送")
             return
-        # Discover actual platform ID
-        actual_platform_id = "aiocqhttp"
-        try:
-            pm = self.context.platform_manager
-            for p in pm.platform_insts:
-                m = p.meta()
-                logger.info(f"[MajsoulMonitor] Found platform: id='{m.id}', name='{m.name}'")
-                if m.name == "aiocqhttp":
-                    actual_platform_id = m.id
-        except Exception as e:
-            logger.warning(f"[MajsoulMonitor] Platform discovery failed: {e}", exc_info=True)
-        chain = MessageChain(chain=components)
+        if not self._plugin_active():
+            logger.info("[MajsoulMonitor] 选中的平台实例未启用，跳过发送")
+            return
         for gid in group_ids:
+            session, qq_official = self._session_for_group(str(gid))
+            if not session:
+                continue
             try:
-                session = gid
-                if gid.isdigit():
-                    session = f"{actual_platform_id}:GroupMessage:{gid}"
-                logger.info(f"[MajsoulMonitor] Sending to session: {session}")
-                result = await self.context.send_message(session, chain)
-                logger.info(f"[MajsoulMonitor] send_message result={result} for {session}")
+                if qq_official:
+                    await self._send_qq_official(session, list(components), Plain, MessageChain)
+                else:
+                    logger.info(f"[MajsoulMonitor] Sending to session: {session}")
+                    await self._send_chain_once(session, MessageChain(chain=list(components)))
             except Exception as e:
-                logger.warning(f"[MajsoulMonitor] 发送到群 {gid} 失败: {e}", exc_info=True)
+                logger.warning(f"[MajsoulMonitor] 发送到群 {self._log_group_names(gid)} 失败: {e}", exc_info=True)
+
+    async def _send_qq_official(
+        self, session: str, components: List[Any], plain_cls: Any, chain_cls: Any
+    ) -> None:
+        """QQ 官方机器人：去掉 URL、必要时分段，并强制用纯文本发送。"""
+        texts = [str(getattr(c, "text", "") or "") for c in components if isinstance(c, plain_cls)]
+        media = [c for c in components if not isinstance(c, plain_cls)]
+        text = self._strip_urls_for_qq("".join(texts))
+        for index, chunk in enumerate(self._split_text(text, self._qq_official_text_limit())):
+            if index:
+                await asyncio.sleep(0.6)  # 主动消息有频控，别连着轰
+            chain = chain_cls(chain=[plain_cls(chunk)])
+            self._mark_plain_chain(chain)
+            await self._send_chain_once(session, chain)
+        for index, component in enumerate(media):
+            if index or text:
+                await asyncio.sleep(0.6)
+            chain = chain_cls(chain=[component])
+            self._mark_plain_chain(chain)
+            await self._send_chain_once(session, chain)
+
+    async def _send_chain_once(self, session: str, chain: Any) -> bool:
+        logger.info(f"[MajsoulMonitor] Sending to session: {session}")
+        try:
+            result = await self.context.send_message(session, chain)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[MajsoulMonitor] 发送到 {session} 失败: {e}", exc_info=True)
+            return False
+        if result is False:
+            logger.warning(f"[MajsoulMonitor] 发送到 {session} 被平台拒绝（返回 False）")
+        else:
+            logger.info(f"[MajsoulMonitor] send_message result={result} for {session}")
+        return result is not False
 
     async def _send_notification(self, message: str, group_ids: List[str]):
         """通过 AstrBot 消息平台发送通知"""
         from astrbot.core.message.components import Plain
-        logger.info(f"[MajsoulMonitor] _send_notification called, group_ids={group_ids}, msg_len={len(message)}")
+        logger.info(f"[MajsoulMonitor] _send_notification called, group_ids={self._log_group_names('、'.join(str(x) for x in group_ids))}, msg_len={len(message)}")
         await self._send_chain([Plain(message)], group_ids)
 
     async def _send_image(self, path: str, group_ids: List[str]) -> bool:
@@ -5395,6 +6831,10 @@ class MajsoulMonitorPlugin(Star):
 
     async def _group_owner_admins(self, event, group_id: str):
         """取群主和管理员：返回 (群主ID, 管理员ID集合)，拿不到时返回 ("", set())。"""
+        # QQ 官方群目前直接跳过权限检查（见 _handle_broadcast_switch），这里保留
+        # 「获取群成员列表」接口的兜底：等机器人拿到该接口白名单权限后可直接切回。
+        if self._is_qq_official_event(event):
+            return await self._qq_official_owner_admins(group_id)
         cache = getattr(self, "_group_role_cache", None)
         if cache is None:
             self._group_role_cache = cache = {}
@@ -5408,7 +6848,7 @@ class MajsoulMonitorPlugin(Star):
         try:
             group = await getter()
         except Exception as exc:
-            logger.warning(f"[MajsoulMonitor] 读取群 {group_id} 成员身份失败: {exc}")
+            logger.warning(f"[MajsoulMonitor] 读取群 {self._log_group_names(group_id)} 成员身份失败: {exc}")
             return "", set()
         if group is None:
             return "", set()
@@ -5427,6 +6867,14 @@ class MajsoulMonitorPlugin(Star):
         admins_cfg = [str(a).strip() for a in self.config.get("admins_id", [])]
         if user_id and user_id in admins_cfg:
             return True
+        # AstrBot 自己维护的管理员（admins_id 全局配置）也算；对 QQ 官方机器人，
+        # 这里认的是 member_openid。
+        try:
+            checker = getattr(event, "is_admin", None)
+            if callable(checker) and checker():
+                return True
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[MajsoulMonitor] event.is_admin() 判断失败: {exc}")
         group_id = str(getattr(event, "get_group_id", lambda: "")() or "").strip()
         if not group_id or not user_id:
             return False
@@ -5480,7 +6928,7 @@ class MajsoulMonitorPlugin(Star):
             pass
         return stored.endswith(":" + str(group_id))
 
-    def _log_command_usage(self, event: AstrMessageEvent, name: str, arg: str = "") -> None:
+    async def _log_command_usage(self, event: AstrMessageEvent, name: str, arg: str = "") -> None:
         """记录「谁在哪个群用了哪条指令」，方便在插件日志里查看指令使用情况。"""
         try:
             try:
@@ -5494,6 +6942,9 @@ class MajsoulMonitorPlugin(Star):
                 group_id = str(event.get_group_id() or "").strip()
             except Exception:
                 group_id = ""
+            if group_id:
+                # 日志里写群名，QQ 官方群的群名需要现问一次接口
+                await self._ensure_group_name(event=event, group_id=group_id)
             parts = []
             if group_id:
                 parts.append(f"群 {group_id}")
@@ -5507,36 +6958,12 @@ class MajsoulMonitorPlugin(Star):
         except Exception:
             logger.debug("[MajsoulMonitor] 记录指令使用失败", exc_info=True)
 
-    @filter.custom_filter(GroupLeaveFilter)
-    async def on_group_leave(self, event: AstrMessageEvent):
-        """机器人被踢出群聊 / 主动退出群聊时，把这个群的监控全部删掉。"""
-        raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
-        group_id, reason = group_leave_info(raw)
-        if not group_id:
-            return
-        # 这是通知类事件，不该走聊天/LLM 链路
-        try:
-            event.should_call_llm(False)
-        except Exception:
-            pass
-        try:
-            stats = self._remove_group_monitoring(group_id, reason)
-        except Exception as exc:
-            logger.warning(f"[MajsoulMonitor] 退群清理监控失败: {exc}", exc_info=True)
-            event.stop_event()
-            return
-        if not (stats["players"] or stats["removed"] or stats["settings"]):
-            logger.info(f"[MajsoulMonitor] 群 {group_id} {reason}，但这个群本来就没有监控数据")
-        else:
-            logger.info(
-                f"[MajsoulMonitor] 群 {group_id} {reason}，已清理 {stats['players']} 个玩家的监控"
-                f"（{stats['removed']} 个玩家彻底停止监控）"
-            )
-        event.stop_event()
-
     @filter.event_message_type(filter.EventMessageType.ALL)
     async def on_custom_command(self, event: AstrMessageEvent):
         """可自定义名字的「新增/删除/列表/帮助」指令。"""
+        # 唯一性：只处理选中机器人收到的指令；选中的机器人停用时整个插件不响应
+        if not self._is_active_instance_event(event):
+            return
         text = (getattr(event, "message_str", "") or "").strip()
         if not text:
             return
@@ -5592,6 +7019,9 @@ class MajsoulMonitorPlugin(Star):
 
     async def _handle_custom_help(self, event: AstrMessageEvent):
         """显示本插件的全部指令（/雀魂播报帮助）；播报开关都是按群的，私聊不给用。"""
+        # 唯一性：只有选中机器人收到的指令才处理（选中的机器人停用时全部不响应）
+        if not self._is_active_instance_event(event):
+            return
         add_name, remove_name, list_name, paipu_name, help_name = self._command_names()
         broadcast_names = self._broadcast_cmd_names()
         three_name = broadcast_names.get("three", DEFAULT_CMD_THREE)
@@ -5599,12 +7029,12 @@ class MajsoulMonitorPlugin(Star):
         friend_name = broadcast_names.get("friend", DEFAULT_CMD_FRIEND)
         contest_name = broadcast_names.get("contest", DEFAULT_CMD_CONTEST)
         group_id = str(getattr(event, "get_group_id", lambda: "")() or "").strip()
-        self._log_command_usage(event, help_name)
+        await self._log_command_usage(event, help_name)
         if not group_id:
-            yield event.plain_result("⚠️ 请在群聊中使用此指令")
+            yield self._reply(event, "⚠️ 请在群聊中使用此指令")
             return
         try:
-            nonfriend_limit = int(self.config.get("nonfriend_daily_limit", 2))
+            nonfriend_limit = self._cfg_int("nonfriend_daily_limit", NF_DAILY_LIMIT_DEFAULT)
         except (TypeError, ValueError):
             nonfriend_limit = -1
         limit_text = "不限制" if nonfriend_limit < 0 else f"{nonfriend_limit}次"
@@ -5640,7 +7070,7 @@ class MajsoulMonitorPlugin(Star):
             f"比赛播报：{'开' if settings.get('contest') else '关'}",
             f"监控有效期：{valid_text}",
         ]
-        yield event.plain_result("\n".join(lines))
+        yield self._reply(event, "\n".join(lines))
 
     # 播报开关指令可以接受的参数写法
     _SWITCH_ON_WORDS = {"开", "开启", "打开", "启用", "on", "open", "1", "true", "yes", "是"}
@@ -5648,22 +7078,27 @@ class MajsoulMonitorPlugin(Star):
 
     async def _handle_broadcast_switch(self, event: AstrMessageEvent, kind: str, arg: str = ""):
         """处理「/三麻播报 开」这类指令：只改本群的开关。"""
+        # 唯一性：只有选中机器人收到的指令才处理（选中的机器人停用时全部不响应）
+        if not self._is_active_instance_event(event):
+            return
         if kind not in BROADCAST_KINDS:
             return
         label = BROADCAST_LABELS.get(kind, kind)
         cmd_name = self._broadcast_cmd_names().get(kind, BROADCAST_CMD_DEFAULTS.get(kind, label))
-        self._log_command_usage(event, cmd_name, arg)
+        await self._log_command_usage(event, cmd_name, arg)
         group_id = str(getattr(event, "get_group_id", lambda: "")() or "").strip()
         if not group_id:
-            yield event.plain_result(f"⚠️ /{cmd_name} 只能在群聊里使用")
+            yield self._reply(event, f"⚠️ /{cmd_name} 只能在群聊里使用")
             return
-        if not await self._is_admin(event):
-            yield event.plain_result("⚠️ 你没有权限修改本群的播报设置（仅限本群管理员/群主）")
+        # QQ 官方机器人拿不到群成员身份（群主/管理员接口是白名单能力），
+        # 所以官方群的四个播报开关对所有群成员开放；OneBot 仍按群主/管理员限制。
+        if not self._is_qq_official_event(event) and not await self._is_admin(event):
+            yield self._reply(event, "⚠️ 你没有权限修改本群的播报设置（仅限本群管理员/群主）")
             return
         text = str(arg or "").strip().lower()
         if not text:
             current = self._group_setting(group_id, kind)
-            yield event.plain_result(
+            yield self._reply(event, 
                 f"本群{label}：{'开启' if current else '关闭'}\n"
                 f"用法：/{cmd_name} 开 或 /{cmd_name} 关"
             )
@@ -5673,15 +7108,20 @@ class MajsoulMonitorPlugin(Star):
         elif text in self._SWITCH_OFF_WORDS:
             enabled = False
         else:
-            yield event.plain_result(f"⚠️ 参数只能是「开」或「关」，例如：/{cmd_name} 开")
+            yield self._reply(event, f"⚠️ 参数只能是「开」或「关」，例如：/{cmd_name} 开")
             return
         changed = self._set_group_setting(group_id, kind, enabled)
         state_text = "开启" if enabled else "关闭"
         if changed:
             message = f"✅ 本群{label}已{state_text}"
+            self._write_query_log(
+                "SYSTEM", "群播报设置",
+                f"群 {self._log_group_names(group_id)}：{label}{state_text}（指令）",
+                "INFO",
+            )
         else:
             message = f"ℹ️ 本群{label}本来就是{state_text}"
-        yield event.plain_result(message)
+        yield self._reply(event, message)
 
     @staticmethod
     def _event_user_key(event) -> tuple:
@@ -5708,15 +7148,18 @@ class MajsoulMonitorPlugin(Star):
 
     async def _handle_paipu_command(self, event: AstrMessageEvent, arg: str = ""):
         """查看牌谱回放（/雀魂牌谱 链接或ID）。"""
+        # 唯一性：只有选中机器人收到的指令才处理（选中的机器人停用时全部不响应）
+        if not self._is_active_instance_event(event):
+            return
         arg = (arg or "").strip()
         paipu_name = self._command_names()[3]
-        self._log_command_usage(event, paipu_name, arg)
+        await self._log_command_usage(event, paipu_name, arg)
         if not arg:
-            yield event.plain_result(f"用法：/{paipu_name} 牌谱链接或牌谱ID")
+            yield self._reply(event, f"用法：/{paipu_name} 牌谱链接或牌谱ID")
             return
         game_id = extract_paipu_id(arg)
         if not game_id:
-            yield event.plain_result("❌ 无法识别牌谱链接或 ID。")
+            yield self._reply(event, "❌ 无法识别牌谱链接或 ID。")
             return
         group_id = event.get_group_id()
         place = f"{group_id}群" if group_id else "私聊"
@@ -5731,7 +7174,7 @@ class MajsoulMonitorPlugin(Star):
                 f"在{place}请求回放牌谱 {game_id}，原因：监控未启动",
                 "ERROR",
             )
-            yield event.plain_result("⚠️ 监控未启动，请先在账号池登录账号。")
+            yield self._reply(event, "⚠️ 监控未启动，请先在账号池登录账号。")
             return
         current_uid = str(getattr(self._monitor, "current_uid", "") or "")
         if current_uid and self._monitor.paipu_permission(current_uid) == "无":
@@ -5740,9 +7183,9 @@ class MajsoulMonitorPlugin(Star):
                 f"在{place}请求回放牌谱 {game_id}，原因：当前账号 {self._account_label(current_uid)} 今天没有牌谱权限",
                 "ERROR",
             )
-            yield event.plain_result("❌ 当前账号今天没有牌谱权限，无法查看牌谱回放。")
+            yield self._reply(event, "❌ 当前账号今天没有牌谱权限，无法查看牌谱回放。")
             return
-        yield event.plain_result("🔍 正在拉取牌谱，请稍候…")
+        yield self._reply(event, "🔍 正在拉取牌谱，请稍候…")
         timed_out = False
         try:
             raw = await asyncio.wait_for(self._monitor.fetch_paipu_log(game_id), timeout=40)
@@ -5761,7 +7204,7 @@ class MajsoulMonitorPlugin(Star):
                 f"在{place}请求回放牌谱 {game_id}，原因：{reason}",
                 "ERROR",
             )
-            yield event.plain_result(
+            yield self._reply(event, 
                 "❌ 牌谱拉取失败。\n请确认链接/ID 正确，且当前登录账号有牌谱查看权限。"
             )
             return
@@ -5775,14 +7218,17 @@ class MajsoulMonitorPlugin(Star):
         summary = format_paipu_summary(raw, game_id)
         if len(summary) > 3500:
             summary = summary[:3500] + "\n…（内容过长，已截断）"
-        yield event.plain_result(summary)
+        yield self._reply(event, summary)
 
     async def _handle_custom_list(self, event: AstrMessageEvent):
         """显示本群监控列表（/雀魂播报列表）。"""
-        self._log_command_usage(event, self._command_names()[2])
+        # 唯一性：只有选中机器人收到的指令才处理（选中的机器人停用时全部不响应）
+        if not self._is_active_instance_event(event):
+            return
+        await self._log_command_usage(event, self._command_names()[2])
         group_id = event.get_group_id()
         if not group_id:
-            yield event.plain_result("⚠️ 请在群聊中使用此指令。")
+            yield self._reply(event, "⚠️ 请在群聊中使用此指令。")
             return
         names = []
         for nick, info in self.monitored.items():
@@ -5791,7 +7237,7 @@ class MajsoulMonitorPlugin(Star):
                 names.append(nick)
         if not names:
             add_name = self._command_names()[0]
-            yield event.plain_result(
+            yield self._reply(event, 
                 f"📋 还没有监控玩家。\n使用 /{add_name} 玩家昵称 添加。"
             )
             return
@@ -5814,7 +7260,7 @@ class MajsoulMonitorPlugin(Star):
                         + datetime.fromtimestamp(expire_ts).strftime("%Y-%m-%d %H:%M")
                     )
             lines.append(line)
-        yield event.plain_result("\n".join(lines))
+        yield self._reply(event, "\n".join(lines))
 
     def _has_online_account(self) -> bool:
         """有没有账号正登录着；没有就没法搜玩家、也没法播报。"""
@@ -5929,23 +7375,30 @@ class MajsoulMonitorPlugin(Star):
         return f"播报时限延长{value}{unit_text}。"
 
     async def _handle_custom_add(self, event: AstrMessageEvent, arg: str):
+        # 唯一性：只有选中机器人收到的指令才处理（选中的机器人停用时全部不响应）
+        if not self._is_active_instance_event(event):
+            return
         # 新增监控不受「仅群管理员可用」限制，群成员都能用；那个开关只管四个播报指令
-        self._log_command_usage(event, self._command_names()[0], arg)
+        await self._log_command_usage(event, self._command_names()[0], arg)
         group_id = event.get_group_id()
         if not group_id:
-            yield event.plain_result("⚠️ 请在群聊中使用此指令。")
+            yield self._reply(event, "⚠️ 请在群聊中使用此指令。")
             return
         add_name = self._command_names()[0]
         if not arg:
-            yield event.plain_result(f"用法：/{add_name} 玩家昵称或雀魂ID")
+            yield self._reply(event, f"用法：/{add_name} 玩家昵称或雀魂ID")
             return
+        # 记下这个群属于哪个机器人，监控数据才会写进对应实例的目录
+        inst = self._event_instance_id(event) or active_instance_id()
+        if inst:
+            bind_group_instance(str(group_id), inst)
         if not self._has_online_account():
-            yield event.plain_result("目前无法播报，请联系管理员在账号池添加账号。")
+            yield self._reply(event, "目前无法播报，请联系管理员在账号池添加账号。")
             return
         # 群里只按昵称搜索；纯数字也可能是昵称，同样走昵称搜索
         player = await self._resolve_player_any(arg, allow_id=False)
         if not player:
-            yield event.plain_result(self._not_found_message(arg))
+            yield self._reply(event, self._not_found_message(arg))
             return
         account_id = int(player.get("account_id") or 0)
         display_name = str(player.get("nickname") or arg)
@@ -6000,7 +7453,7 @@ class MajsoulMonitorPlugin(Star):
         extra = await self._nonfriend_add_notice(account_id)
         if existed and not group_added:
             suffix = f"\n{extra}" if extra else ""
-            yield event.plain_result(f"ℹ️ {display_name} 已在监控列表中，{self._renew_notice()}{suffix}")
+            yield self._reply(event, f"ℹ️ {display_name} 已在监控列表中，{self._renew_notice()}{suffix}")
         else:
             # 播报时限放在未加好友提示前面（两行各占一行）
             suffix = f"\n{self._validity_notice()}"
@@ -6018,20 +7471,23 @@ class MajsoulMonitorPlugin(Star):
                 int(player.get("level3_score") or 0),
             )
             head = f"{rank_text}，" if rank_text else ""
-            yield event.plain_result(
+            yield self._reply(event, 
                 f"✅ 已新增监控：{display_name}（{head}雀魂ID {display_id}）{suffix}"
             )
 
     async def _handle_custom_remove(self, event: AstrMessageEvent, arg: str):
+        # 唯一性：只有选中机器人收到的指令才处理（选中的机器人停用时全部不响应）
+        if not self._is_active_instance_event(event):
+            return
         # 删除监控同样不受「仅群管理员可用」限制
-        self._log_command_usage(event, self._command_names()[1], arg)
+        await self._log_command_usage(event, self._command_names()[1], arg)
         group_id = event.get_group_id()
         if not group_id:
-            yield event.plain_result("⚠️ 请在群聊中使用此指令。")
+            yield self._reply(event, "⚠️ 请在群聊中使用此指令。")
             return
         remove_name = self._command_names()[1]
         if not arg:
-            yield event.plain_result(f"用法：/{remove_name} 玩家昵称或雀魂ID")
+            yield self._reply(event, f"用法：/{remove_name} 玩家昵称或雀魂ID")
             return
 
         key = None
@@ -6049,14 +7505,14 @@ class MajsoulMonitorPlugin(Star):
                     int(player.get("account_id") or 0), str(player.get("nickname") or "")
                 )
         if key is None:
-            yield event.plain_result(f"❌ 监控列表里没有找到「{arg}」。")
+            yield self._reply(event, f"❌ 监控列表里没有找到「{arg}」。")
             return
 
         entry = self.monitored[key]
         gids = list(entry.get("group_ids", []))
         new_gids = [g for g in gids if not self._group_matches(g, group_id, event)]
         if len(new_gids) == len(gids):
-            yield event.plain_result(f"⚠️ 没有需要删除的监控：{key}。")
+            yield self._reply(event, f"⚠️ 没有需要删除的监控：{key}。")
             return
         if new_gids:
             entry["group_ids"] = new_gids
@@ -6072,8 +7528,8 @@ class MajsoulMonitorPlugin(Star):
                 f"{key} 群 {group_id}，剩余 {','.join(new_gids)}",
                 "INFO",
             )
-            logger.info(f"[MajsoulMonitor] {key} 解除群 {group_id} 绑定（指令），剩余 {new_gids}")
-            yield event.plain_result(f"✅ 已删除监控：{key}")
+            logger.info(f"[MajsoulMonitor] {key} 解除群 {self._log_group_names(group_id)} 绑定（指令），剩余 {self._log_group_names('、'.join(str(x) for x in new_gids))}")
+            yield self._reply(event, f"✅ 已删除监控：{key}")
         else:
             acc = int(self.monitored[key].get("account_id") or self.monitored[key].get("player_id") or 0)
             del self.monitored[key]
@@ -6086,7 +7542,7 @@ class MajsoulMonitorPlugin(Star):
             shown = f"{key}({show_uid(acc)})" if acc else key
             self._write_query_log("SYSTEM", "删除监控玩家", f"{shown}（所有群，指令）", "INFO")
             logger.info(f"[MajsoulMonitor] 通过自定义指令删除监控玩家: {shown}")
-            yield event.plain_result(f"✅ 已删除监控：{key}")
+            yield self._reply(event, f"✅ 已删除监控：{key}")
 
     @filter.command(DEFAULT_CMD_ADD)
     async def cmd_add_monitor(self, event: AstrMessageEvent, nickname: str = ""):

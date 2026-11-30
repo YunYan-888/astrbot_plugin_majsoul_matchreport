@@ -1,107 +1,225 @@
 {
     "nonfriend_daily_limit": {
-        "description": "非好友每日播报次数上限：-1=无限制，0~10=每天最多播报几局（默认2）",
-        "type": "int",
-        "default": 2
+        "description": "非好友播报上限",
+        "type": "string",
+        "default": "2",
+        "options": [
+            "-1",
+            "0",
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "10"
+        ],
+        "labels": [
+            "不限制",
+            "关闭",
+            "1 次",
+            "2 次",
+            "3 次",
+            "4 次",
+            "5 次",
+            "6 次",
+            "7 次",
+            "8 次",
+            "9 次",
+            "10 次"
+        ],
+        "hint": "设置非好友每天最多播报局数，默认 2 次。非好友对局轮询牌谱要消耗大量查询次数，建议不要设置过高。"
     },
     "friend_poll_interval": {
-        "description": "好友轮询间隔（秒）T1：监控玩家是好友时，每隔这么久看一次好友列表里这局的观战入口还在不在，默认30",
+        "description": "好友轮询间隔（秒）",
         "type": "int",
-        "default": 30
+        "default": 30,
+        "hint": "轮询好友观战列表间隔。默认 30 秒。"
     },
     "poll_interval": {
-        "description": "非好友轮询间隔（秒）T2：监控玩家不是好友时，对局掉出观战列表后每隔这么久查一次牌谱，默认120",
+        "description": "非好友轮询间隔（秒）",
         "type": "int",
-        "default": 120
+        "default": 120,
+        "hint": "非好友的对局掉出段位场观战列表后，轮询牌谱时间间隔，默认 120 秒。非好友对局轮询牌谱会消耗大量查询次数，建议不要设置过高。"
     },
     "monitor_valid_value": {
-        "description": "监控有效期数值：从添加监控开始算起，超过后将停止监控，届时需重新添加监控方可继续播报。默认 3（配合单位为「月」）",
+        "description": "监控有效期数值",
         "type": "int",
-        "default": 3
+        "default": 3,
+        "hint": "为防止永久播报，设置了监控有效期。默认有效期 3 个月。如不需要此功能，可在下面单位处设置为不限制。"
     },
     "monitor_valid_unit": {
-        "description": "监控有效期单位：day=日，week=周，month=月，forever=不限制（不限制时数值忽略，监控时间为「-」的老数据也不会过期）",
+        "description": "监控有效期单位",
         "type": "string",
-        "default": "month"
+        "default": "month",
+        "options": [
+            "day",
+            "week",
+            "month",
+            "forever"
+        ],
+        "labels": [
+            "日",
+            "周",
+            "月",
+            "不限制"
+        ],
+        "hint": "监控有效期默认 3 个月；不需要此功能时把单位设为「不限制」。"
     },
     "monitor_three_player": {
-        "description": "三麻播报：所有群聊的初始默认设置，各群可以用 /三麻播报 开 或 /三麻播报 关 单独调整（段位场三麻房间始终会被扫描）",
+        "description": "三麻播报（所有群的默认值）",
         "type": "bool",
-        "default": true
+        "default": true,
+        "hint": "新群默认是否播报三麻对局（可在插件 UI 的群播报设置里单独改）。",
+        "invisible": true
     },
     "monitor_east": {
-        "description": "东场播报：所有群聊的初始默认设置，各群可以用 /东场播报 开 或 /东场播报 关 单独调整（段位场所有房间始终会被扫描）",
+        "description": "东场播报（所有群的默认值）",
         "type": "bool",
-        "default": true
+        "default": true,
+        "hint": "新群默认是否播报东场对局（可在插件 UI 里单独改）。",
+        "invisible": true
     },
     "monitor_friend": {
-        "description": "友人播报：所有群聊的初始默认设置，各群可以用 /友人播报 开 或 /友人播报 关 单独调整；只播报好友的友人场对局",
+        "description": "友人播报（所有群的默认值）",
         "type": "bool",
-        "default": false
+        "default": false,
+        "hint": "新群默认是否播报友人场对局（可在插件 UI 里单独改）。",
+        "invisible": true
     },
     "monitor_contest": {
-        "description": "比赛播报：所有群聊的初始默认设置，各群可以用 /比赛播报 开 或 /比赛播报 关 单独调整；只播报好友的比赛场对局",
+        "description": "比赛播报（所有群的默认值）",
         "type": "bool",
-        "default": false
+        "default": false,
+        "hint": "新群默认是否播报比赛场对局（可在插件 UI 里单独改）。",
+        "invisible": true
     },
     "auto_approve_friends": {
-        "description": "是否自动同意登录账号收到的好友申请",
+        "description": "自动同意好友申请",
         "type": "bool",
-        "default": true
+        "default": true,
+        "hint": "好友申请是否自动同意。",
+        "invisible": true
     },
     "log_retain_days": {
-        "description": "日志保存时间（天）：查询日志只保留这么多天，超过的会自动清理；默认 30 天",
+        "description": "日志保留天数",
         "type": "int",
-        "default": 30
+        "default": 30,
+        "hint": "查询日志保留多少天，超期自动清理。",
+        "invisible": true
     },
     "admins_id": {
-        "description": "额外授权的管理员QQ号列表：这些人不受群管理员限制，可以直接改本群的四个播报开关（可用于跨群授权）",
+        "description": "额外授权的管理员",
         "type": "list",
-        "default": []
+        "default": [],
+        "hint": "填 QQ 号；QQ 官方机器人填 member_openid。",
+        "invisible": true
+    },
+    "qq_official_platform_id": {
+        "description": "QQ 官方平台实例 ID（已迁移）",
+        "type": "string",
+        "default": "",
+        "hint": "已改到插件管理页「设置 → 平台实例」下拉选择，这里只作为旧配置的兼容项，不需要再填。",
+        "invisible": true
+    },
+    "qq_official_text_limit": {
+        "description": "QQ 官方单条文本上限（字符）",
+        "type": "int",
+        "default": 1800,
+        "hint": "超过会按行分段发送，一般不用改。",
+        "invisible": true
     },
     "cmd_add_name": {
-        "description": "新增监控的指令名（不带斜杠），默认 雀魂播报",
+        "description": "新增监控指令名",
         "type": "string",
-        "default": "雀魂播报"
+        "default": "雀魂播报",
+        "hint": "在插件 UI 的「指令设置」里修改。",
+        "invisible": true
     },
     "cmd_remove_name": {
-        "description": "删除监控的指令名（不带斜杠），默认 删除播报",
+        "description": "删除监控指令名",
         "type": "string",
-        "default": "删除播报"
+        "default": "删除播报",
+        "hint": "在插件 UI 的「指令设置」里修改。",
+        "invisible": true
     },
     "cmd_list_name": {
-        "description": "查看列表的指令名（不带斜杠），默认 雀魂播报列表",
+        "description": "查看列表指令名",
         "type": "string",
-        "default": "雀魂播报列表"
+        "default": "雀魂播报列表",
+        "hint": "在插件 UI 的「指令设置」里修改。",
+        "invisible": true
     },
     "cmd_help_name": {
-        "description": "帮助的指令名（不带斜杠），默认 雀魂播报帮助",
+        "description": "帮助指令名",
         "type": "string",
-        "default": "雀魂播报帮助"
+        "default": "雀魂播报帮助",
+        "hint": "在插件 UI 的「指令设置」里修改。",
+        "invisible": true
     },
     "cmd_paipu_name": {
-        "description": "牌谱回放指令名（不带斜杠），默认 雀魂牌谱",
+        "description": "牌谱回放指令名",
         "type": "string",
-        "default": "雀魂牌谱"
+        "default": "雀魂牌谱",
+        "hint": "在插件 UI 的「指令设置」里修改。",
+        "invisible": true
     },
     "cmd_three_name": {
-        "description": "三麻播报开关的指令名（不带斜杠），默认 三麻播报",
+        "description": "三麻播报开关指令名",
         "type": "string",
-        "default": "三麻播报"
+        "default": "三麻播报",
+        "hint": "在插件 UI 的「指令设置」里修改。",
+        "invisible": true
     },
     "cmd_east_name": {
-        "description": "东场播报开关的指令名（不带斜杠），默认 东场播报",
+        "description": "东场播报开关指令名",
         "type": "string",
-        "default": "东场播报"
+        "default": "东场播报",
+        "hint": "在插件 UI 的「指令设置」里修改。",
+        "invisible": true
     },
     "cmd_friend_name": {
-        "description": "友人播报开关的指令名（不带斜杠），默认 友人播报",
+        "description": "友人播报开关指令名",
         "type": "string",
-        "default": "友人播报"
+        "default": "友人播报",
+        "hint": "在插件 UI 的「指令设置」里修改。",
+        "invisible": true
     },
     "cmd_contest_name": {
-        "description": "比赛播报开关的指令名（不带斜杠），默认 比赛播报",
+        "description": "比赛播报开关指令名",
         "type": "string",
-        "default": "比赛播报"
+        "default": "比赛播报",
+        "hint": "在插件 UI 的「指令设置」里修改。",
+        "invisible": true
+    },
+    "ui_note": {
+        "description": "其他设置请在插件UI界面修改",
+        "type": "string",
+        "default": "",
+        "hint": ""
+    },
+    "enabled": {
+        "description": "插件开关",
+        "type": "bool",
+        "default": true,
+        "hint": "已改到插件管理页的「设置 → 插件开关」控制。",
+        "invisible": true
+    },
+    "api_nodes": {
+        "description": "牌谱屋 API 节点",
+        "type": "list",
+        "default": [],
+        "hint": "已改到插件管理页的「设置 → 牌谱屋 API 节点」控制。",
+        "invisible": true
+    },
+    "platform_instance_id": {
+        "description": "当前平台实例",
+        "type": "string",
+        "default": "",
+        "hint": "已改到插件管理页的「设置 → 平台实例」下拉选择。",
+        "invisible": true
     }
 }

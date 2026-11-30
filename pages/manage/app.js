@@ -65,6 +65,7 @@ function applyTheme(theme) {
   }
 }
 var _themeTouched = false;
+var _themeLoaded = false;
 
 function saveThemeToServer(theme) {
   try {
@@ -73,54 +74,138 @@ function saveThemeToServer(theme) {
   } catch(e) {}
 }
 
-async function loadServerTheme() {
+function _storedTheme() {
   try {
-    if (!window.AstrBotPluginPage || !window.AstrBotPluginPage.apiGet) return;
+    var v = localStorage.getItem("majsoul_theme");
+    if (v === "dark" || v === "light") return v;
+  } catch(e) {}
+  return "";
+}
+
+async function loadServerTheme(attempt) {
+  attempt = attempt || 0;
+  try {
+    if (!window.AstrBotPluginPage || !window.AstrBotPluginPage.apiGet) return false;
     await window.AstrBotPluginPage.ready();
     var res = await window.AstrBotPluginPage.apiGet("api/theme");
-    if (_themeTouched) return;
+    if (_themeTouched) return true;
     var serverTheme = res && res.theme;
     if (!serverTheme && res && res.data) serverTheme = res.data.theme;
     if (serverTheme === "dark" || serverTheme === "light") {
+      // 服务端有记录就以它为准（换浏览器/清缓存也能恢复）
+      _themeLoaded = true;
       try { localStorage.setItem("majsoul_theme", serverTheme); } catch(e) {}
       applyTheme(serverTheme);
-    } else {
-      // 第一次升级到服务端保存：把当前 localStorage 里的主题写回去
-      var saved = "light";
-      try { saved = localStorage.getItem("majsoul_theme") || "light"; } catch(e) {}
-      saveThemeToServer(saved === "dark" ? "dark" : "light");
+      return true;
     }
-  } catch(e) {}
+    // 服务端还没有记录：把本地偏好写回去
+    var saved = _storedTheme();
+    if (saved) saveThemeToServer(saved);
+    return true;
+  } catch(e) {
+    // 桥接还没就绪/接口还没注册时重试，避免一直停在浅色
+    if (attempt < 5) setTimeout(function() { loadServerTheme(attempt + 1); }, 400 * (attempt + 1));
+    return false;
+  }
 }
 
 function toggleTheme() {
   var dark = !document.documentElement.classList.contains("dark");
   var theme = dark ? "dark" : "light";
   _themeTouched = true;
+  _themeLoaded = true;
   try { localStorage.setItem("majsoul_theme", theme); } catch(e) {}
   applyTheme(theme);
   saveThemeToServer(theme);
 }
 (function initTheme() {
-  var saved = "light";
-  try { saved = localStorage.getItem("majsoul_theme") || "light"; } catch(e) {}
-  applyTheme(saved === "dark" ? "dark" : "light");
+  var stored = _storedTheme();
+  if (stored) {
+    applyTheme(stored);
+  } else {
+    // localStorage 拿不到（例如 iframe 被沙箱化）时先跟系统偏好，服务端值到了再覆盖
+    var prefersDark = false;
+    try { prefersDark = !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches); } catch(e) {}
+    applyTheme(prefersDark ? "dark" : "light");
+  }
   loadServerTheme();
   window.addEventListener("load", function() { loadServerTheme(); });
+  document.addEventListener("visibilitychange", function() {
+    if (!document.hidden && !_themeLoaded && !_themeTouched) loadServerTheme();
+  });
 })();
 
 // ── 插件设置页 ──
+var _platformInstances = [];   // [{id, type, label}]
+var _platformActive = "";
+var _platformError = "";       // 拉取平台实例失败时的原因，显示在设置页提示里
+
+// 当前选中的平台实例是不是 QQ 官方机器人（官方群的 openid 没法手打，所以不提供「右键添加群聊」）
+function activePlatformType() {
+  var id = String(_platformActive || "");
+  var sel = document.getElementById("cfg-platform-instance");
+  if (sel && sel.value) id = String(sel.value);
+  var list = _platformInstances || [];
+  for (var i = 0; i < list.length; i++) {
+    if (String(list[i].id) === id) return String(list[i].type || "");
+  }
+  return "";
+}
+function isOfficialPlatformActive() {
+  var t = activePlatformType();
+  return t === "qq_official" || t === "qq_official_webhook";
+}
+// AstrBot 不同版本的页面桥返回结构不一样：
+//   新版桥把请求结果原样给页面 → {ok, data}
+//   4.27 之类的桥会先剥一层 data → 直接就是 {instances, ...}
+// 统一成「拿到最内层的对象」，两种都能用。
+function apiPayload(res) {
+  if (!res || typeof res !== "object") return res;
+  if (res.data && typeof res.data === "object") return res.data;
+  return res;
+}
 async function loadConfig() {
   var el = document.getElementById("config-content");
   try {
     await window.AstrBotPluginPage.ready();
-    var data = await window.AstrBotPluginPage.apiGet("api/config");
+    try {
+      var pf = apiPayload(await window.AstrBotPluginPage.apiGet("api/platforms"));
+      if (pf && Array.isArray(pf.instances)) {
+        _platformInstances = pf.instances;
+        _platformActive = pf.active || "";
+        _platformError = "";
+      } else if (pf && pf.message) {
+        _platformError = String(pf.message);
+      } else if (pf) {
+        _platformError = "接口返回格式不认识：" + JSON.stringify(pf).slice(0, 120);
+      }
+    } catch(e2) {
+      // 拿不到就只显示当前值，并把原因写到设置页提示里，方便判断是不是后台没重载
+      _platformError = String((e2 && (e2.message || e2.statusText)) || e2 || "未知错误");
+    }
+    var data = apiPayload(await window.AstrBotPluginPage.apiGet("api/config"));
+    if (!data || typeof data !== "object") throw new Error("配置接口返回为空");
     _configOriginal = JSON.parse(JSON.stringify(data));
     _configDirty = false;
     renderConfig(data);
   } catch(e) {
     el.innerHTML = '<div class="empty">加载配置失败: ' + esc(e.message || String(e)) + '</div>';
   }
+}
+function platformInstanceOptions(current) {
+  var html = '';
+  var found = false;
+  for (var i = 0; i < _platformInstances.length; i++) {
+    var item = _platformInstances[i];
+    var sel = item.id === current ? ' selected' : '';
+    if (item.id === current) found = true;
+    html += '<option value="' + esc(item.id) + '"' + sel + '>' + esc(item.label) + '</option>';
+  }
+  if (!found && current) {
+    html = '<option value="' + esc(current) + '" selected>' + esc(current) + '</option>' + html;
+  }
+  if (!html) html = '<option value="">（未检测到平台实例）</option>';
+  return html;
 }
 function extractNodeLabel(url) {
   try {
@@ -238,6 +323,16 @@ function renderConfig(cfg) {
         '<span class="hint" id="enable-hint">' + (cfg.enabled !== false ? '已启用（监控运行中）' : '已停用（所有活动停止）') + '</span>' +
       '</div>' +
     '</div>' +
+    '<div class="config-section">' +
+      '<h3>🖥 平台实例</h3>' +
+      '<div class="config-row">' +
+        '<label>选择平台实例</label>' +
+        '<select id="cfg-platform-instance" class="wide-select" onchange="onPlatformInstanceChange()">' + platformInstanceOptions(cfg.platform_instance_id || _platformActive) + '</select>' +
+        '<span class="hint">' + (_platformError
+          ? '读取平台实例失败：' + esc(_platformError.slice(0, 160)) + '（插件后台可能还没重载，重载插件后刷新本页）'
+          : '由于不同官方机器人识别的群号不一样，所以每个机器人单独保存一套监控数据。onebot共用一套。') + '</span>' +
+      '</div>' +
+    '</div>' +
     '<div class="poll-settings-wrap' + (cfg.enabled === false ? ' disabled' : '') + '" id="poll-settings-wrap">' +
     '<div class="config-section">' +
       '<h3>🔍 轮询设置</h3>' +
@@ -333,6 +428,18 @@ function togglePollSettings(checkbox) {
   if (wrap) wrap.classList.toggle("disabled", !checkbox.checked);
   markConfigDirty();
 }
+function onPlatformInstanceChange() {
+  var sel = document.getElementById("cfg-platform-instance");
+  var label = sel && sel.selectedIndex >= 0 ? sel.options[sel.selectedIndex].text : "";
+  if (label.indexOf("（未启用）") >= 0 || label.indexOf("（未找到配置）") >= 0) {
+    showToast("「" + label + "」没有在 AstrBot 里启用：插件不会收发消息，启用后重载插件才恢复", false);
+  } else {
+    showToast("切换到「" + label + "」，正在换成该机器人的监控数据", true);
+  }
+  markConfigDirty();
+  // 换机器人等于换一套数据，保存完重新拉一次列表
+  setTimeout(function() { loadData(); loadConfig(); }, 900);
+}
 // 配置页：改动立即保存（并发时排队，避免旧结果覆盖新结果）
 async function saveConfigPage() {
   if (!document.getElementById("cfg-enabled")) return;
@@ -358,6 +465,10 @@ async function saveConfigPage() {
     purge_logs: _pendingLogPurge,
     api_nodes: getApiNodes(),
   };
+  // 只有下拉真的渲染出实例时才提交这一项：
+  // 平台列表没加载出来时下拉是空的，跟着提交 "" 会把已经选好的机器人清掉，下次打开就退回第一个（OneBot）
+  var instSel = document.getElementById("cfg-platform-instance");
+  if (instSel && instSel.value) payload.platform_instance_id = instSel.value;
   try {
     await window.AstrBotPluginPage.ready();
     var resp = await window.AstrBotPluginPage.apiPost("api/config", payload);
@@ -476,7 +587,7 @@ function addAdmin() {
   var div = document.createElement("div");
   div.className = "api-node-item";
   div.innerHTML = '<span class="api-node-label">管理员 ' + (idx+1) + '</span>' +
-    '<input type="text" value="" data-admin-idx="' + idx + '" placeholder="QQ号" onchange="markCommandsDirty()" onkeydown="if(event.key===\'Enter\'){event.preventDefault();this.blur();}">' +
+    '<input type="text" value="" data-admin-idx="' + idx + '" placeholder="QQ号 或 member_openid" onchange="markCommandsDirty()" onkeydown="if(event.key===\'Enter\'){event.preventDefault();this.blur();}">' +
     '<button class="btn-node btn-node-del" onclick="removeAdmin(' + idx + ')" title="移除">×</button>';
   list.appendChild(div);
   div.querySelector("input").focus();
@@ -554,7 +665,7 @@ function renderCommands(cfg) {
     '</div>' +
     '<div class="config-section">' +
       '<h3>🛡️ 额外授权的管理员</h3>' +
-      '<div class="hint" style="margin-bottom:10px">以下管理员不受群管理员限制</div>' +
+      '<div class="hint" style="margin-bottom:10px">以下管理员不受群管理员限制；QQ 官方机器人填 member_openid</div>' +
       '<div id="admin-list">' + adminHtml + '</div>' +
       '<button class="btn-node btn-node-add" onclick="addAdmin()">＋ 添加管理员</button>' +
     '</div>' +
@@ -1095,6 +1206,57 @@ document.getElementById("acct-login-btn").addEventListener("click", async functi
 var monitorView = "player";   // player=按玩家，group=按群聊
 var monitorData = [];
 var monitorGroupSel = "";
+// 各群是否还在群里：{gid: {left: true/false/null, name, label}}
+var groupsStatus = {};
+var _groupsStatusAt = 0;
+
+async function loadGroupsStatus(force) {
+  try {
+    await window.AstrBotPluginPage.ready();
+    var params = {_t: Date.now()};
+    if (force) params.force = 1;
+    var res = apiPayload(await window.AstrBotPluginPage.apiGet("api/groups/status", params));
+    if (res && typeof res === "object" && res.ok !== false) {
+      groupsStatus = res;
+      _groupsStatusAt = Date.now();
+    }
+  } catch(e) {
+    // 检查失败就按「未知」处理，不标红
+  }
+}
+
+// QQ 官方机器人的群标识是 group_openid（一串十六进制，不是数字群号）
+function isOfficialGroupId(gid) {
+  var s = String(gid || "");
+  return !!s && !/^\d+$/.test(s);
+}
+
+// 列表里显示的文字：官方群只显示群名（没有群名才退回 openid），OneBot 群照旧显示群号
+function groupDisplayLabel(gid, name) {
+  var id = String(gid || "");
+  var nm = String(name || "").trim();
+  if (isOfficialGroupId(id)) return nm || id;
+  return id;
+}
+
+// 鼠标悬停提示：OneBot 群显示群名；QQ 官方群的群名已经直接显示在文字上，不再弹提示
+function groupHoverTip(gid, name) {
+  var id = String(gid || "");
+  if (isOfficialGroupId(id)) return "";
+  return String(name || "").trim() || id;
+}
+
+function groupStatusHtml(gid, name) {
+  var st = groupsStatus[gid] || {};
+  var left = st.left === true;
+  var nm = name || st.name || "";
+  var label = groupDisplayLabel(gid, nm);
+  if (left) label += "（已退出）";
+  return {
+    label: label,
+    style: left ? ' style="color:#c62828;font-weight:600"' : ""
+  };
+}
 
 function monitorTabsHtml() {
   return '<div class="monitor-tabs">'
@@ -1107,12 +1269,19 @@ function setMonitorView(view) {
   view = (view === "group") ? "group" : "player";
   if (monitorView === view) return;
   monitorView = view;
+  if (view === "group") {
+    // 进「按群聊」时检查一次所有群还在不在（后端有 2 分钟缓存）
+    var stale = Date.now() - _groupsStatusAt > 60000;
+    loadGroupsStatus(stale).then(function(){ renderMonitor(); });
+    renderMonitor();
+    return;
+  }
   renderMonitor();
 }
 
 function buildPlayerTableHtml() {
   var data = monitorData || [];
-  var h = '<div class="monitor-scroll"><table class="monitor-table"><thead><tr><th>昵称</th><th>账号ID</th><th>近期战绩</th><th>今日播报</th><th>最后对局</th><th>绑定群号</th><th title="每个群单独计算监控时间；点右侧「更新」把该群的监控时间重置为当前时间">监控时间</th><th>操作</th></tr></thead><tbody>';
+  var h = '<div class="monitor-scroll"><table class="monitor-table"><thead><tr><th>昵称</th><th>账号ID</th><th>近期战绩</th><th>今日播报</th><th>最后对局</th><th>绑定群</th><th title="每个群单独计算监控时间；点右侧「更新」把该群的监控时间重置为当前时间">监控时间</th><th>操作</th></tr></thead><tbody>';
     for (var i = 0; i < data.length; i++) {
       var p = data[i];
       var rawWho = p.account_id || p.player_id || "-";
@@ -1152,7 +1321,7 @@ function buildPlayerTableHtml() {
         var expireTime = g ? (g.expire_time || "") : (p.expire_time || "");
         var expired = g ? !!g.expired : !!p.expired;
         var gName = g ? String(g.group_name || "") : "";
-        var gs = gid ? '<span class="badge badge-group group-name-toggle" data-gid="' + gidEsc + '" data-gname="' + attrEsc(gName) + '">' + esc(gid) + '</span>' : '<span style="color:#ccc">未绑定</span>';
+        var gs = gid ? '<span class="badge badge-group group-name-toggle" data-gid="' + gidEsc + '" data-gname="' + attrEsc(groupHoverTip(gid, gName)) + '">' + esc(groupDisplayLabel(gid, gName)) + '</span>' : '<span style="color:#ccc">未绑定</span>';
         var addedTime = rawAdded ? String(rawAdded).slice(0, 16) : "-";
         // 昵称只有一个：玩家所有群都过期时，在昵称后加（过期）；单群过期标在该群监控时间后面
         var nickCell = '<strong>' + esc(p.nickname) + '</strong>' + (playerExpired ? '<span class="expired-tag">（过期）</span>' : '');
@@ -1171,7 +1340,7 @@ function buildPlayerTableHtml() {
           h += '<td class="ts bc-cell"' + rs + '>' + bcText + '</td>';
           h += '<td class="ts last-cell"' + rs + '>' + lastTime + '</td>';
         }
-        h += '<td class="group-cell" data-nickname="' + nickEsc + '" title="右键可添加群聊">' + gs + '</td>';
+        h += '<td class="group-cell" data-nickname="' + nickEsc + '"' + (isOfficialPlatformActive() ? '' : ' title="右键可添加群聊"') + '>' + gs + '</td>';
         h += '<td class="ts time-cell" title="' + attrEsc(addedTitle) + '">' + addedCell + '</td>';
         h += '<td class="ops-cell"><span class="op-btns"><button class="btn-update" data-nickname="' + nickEsc + '" data-group="' + gidEsc + '" title="把该群的监控时间更新为当前时间">更新</button><button class="btn-del" data-nickname="' + nickEsc + '" data-group="' + gidEsc + '">删除</button></span></td></tr>';
       }
@@ -1195,18 +1364,29 @@ function buildGroupViewHtml() {
   });
   groups.sort(function(a, b){ return a.localeCompare(b); });
   if (!groups.length) {
-    return '<div class="empty">还没有玩家绑定群聊<br><span style="font-size:13px;color:#bbb">在「按玩家」里右键一行并选择「添加群聊」</span></div>';
+    var emptyTip = isOfficialPlatformActive()
+      ? '在群里发一条播报指令（玩家绑定群聊时群号由机器人自动记录）'
+      : '在「按玩家」里右键一行并选择「添加群聊」，或在群里发送 /雀魂播报 &lt;昵称&gt;';
+    return '<div class="empty">还没有玩家绑定群聊<br><span style="font-size:13px;color:#bbb">' + emptyTip + '</span>'
+      + '<br><button class="btn-add" style="margin-top:12px" onclick="openAddModal()">＋ 添加玩家</button></div>';
   }
   if (!monitorGroupSel || groups.indexOf(monitorGroupSel) < 0) monitorGroupSel = groups[0];
   var members = data.filter(function(p){
     return (p.groups || []).some(function(g){ return String(g.group_id) === monitorGroupSel; });
   }).sort(function(a, b){ return String(a.nickname).localeCompare(String(b.nickname)); });
   var opts = groups.map(function(g){
-    var label = groupNames[g] ? (g + ' ' + groupNames[g]) : g;
-    return '<option value="' + esc(g).replace(/"/g, '&quot;') + '"' + (g === monitorGroupSel ? ' selected' : '') + '>' + esc(label) + '</option>';
+    var info = groupStatusHtml(g, groupNames[g]);
+    return '<option value="' + esc(g).replace(/"/g, '&quot;') + '"' + (g === monitorGroupSel ? ' selected' : '') + info.style + '>' + esc(info.label) + '</option>';
   }).join('');
-  var bar = '<div class="monitor-group-bar"><span style="font-size:13px;color:#666">选择群聊：</span><select onchange="onMonitorGroupChange(this)">' + opts + '</select><span style="font-size:12px;color:#999">该群监控 ' + members.length + ' 人</span></div>';
-  var h = bar + groupBroadcastBarHtml() + '<div class="monitor-scroll"><table class="monitor-table"><thead><tr><th>昵称</th><th>账号ID</th><th>近期战绩</th><th>今日播报</th><th>最后对局</th><th>绑定群号</th><th title="该群的监控时间；点右侧「更新」把该群的监控时间重置为当前时间">监控时间</th><th>操作</th></tr></thead><tbody>';
+  var selArg = JSON.stringify(String(monitorGroupSel || "")).replace(/"/g, "&quot;");
+  var bar = '<div class="monitor-group-bar"><span style="font-size:13px;color:#666">选择群聊：</span>'
+    + '<select onchange="onMonitorGroupChange(this)">' + opts + '</select>'
+    + '<span style="font-size:12px;color:#999">该群监控 ' + members.length + ' 人</span>'
+    + '<span class="bar-spacer"></span>'
+    + '<button class="btn-purge" onclick="purgeGroupMonitor(this)" title="删除本群下的所有监控玩家">🗑 删除本群监控</button>'
+    + '<button class="btn-add" onclick="openAddModal(' + selArg + ')">＋ 添加玩家</button>'
+    + '</div>';
+  var h = bar + groupBroadcastBarHtml() + '<div class="monitor-scroll"><table class="monitor-table"><thead><tr><th>昵称</th><th>账号ID</th><th>近期战绩</th><th>今日播报</th><th>最后对局</th><th>绑定群</th><th title="该群的监控时间；点右侧「更新」把该群的监控时间重置为当前时间">监控时间</th><th>操作</th></tr></thead><tbody>';
   members.forEach(function(p){
     var g = (p.groups || []).filter(function(x){ return String(x.group_id) === monitorGroupSel; })[0] || {};
     var nickEsc = esc(p.nickname).replace(/"/g, '&quot;');
@@ -1219,13 +1399,14 @@ function buildGroupViewHtml() {
     var addedCell = esc(addedTime) + (expired ? '<span class="expired-tag">（过期）</span>' : '');
     var addedTitle = g.expire_time ? ('到期时间 ' + g.expire_time) : '无限制（不会过期）';
     if (expired) addedTitle = '监控已过期（' + (g.expire_time || '') + '），点「更新」重新计时';
+    var rowGroupName = String(g.group_name || groupNames[monitorGroupSel] || "");
     h += '<tr data-nickname="' + nickEsc + '"' + (expired ? ' class="row-expired"' : '') + '>'
       + '<td class="nick-cell">' + nickCell + '</td>'
       + '<td class="ts acc-cell">' + esc(String(p.display_id || p.account_id || p.player_id || "-")) + '</td>'
       + '<td class="ts ranks-cell">' + playerRanksHtml(p) + '</td>'
       + '<td class="ts bc-cell">' + playerBcHtml(p) + '</td>'
       + '<td class="ts last-cell">' + (p.last_played_time || p.latest_time || "未知") + '</td>'
-      + '<td class="group-cell"><span class="badge badge-group group-name-toggle" data-gid="' + gidEsc + '" data-gname="' + attrEsc(String(g.group_name || "")) + '">' + esc(monitorGroupSel) + '</span></td>'
+      + '<td class="group-cell"><span class="badge badge-group group-name-toggle" data-gid="' + gidEsc + '" data-gname="' + attrEsc(groupHoverTip(monitorGroupSel, rowGroupName)) + '">' + esc(groupDisplayLabel(monitorGroupSel, rowGroupName)) + '</span></td>'
       + '<td class="ts time-cell" title="' + attrEsc(addedTitle) + '">' + addedCell + '</td>'
       + '<td class="ops-cell"><span class="op-btns"><button class="btn-update" data-nickname="' + nickEsc + '" data-group="' + gidEsc + '" title="把该群的监控时间更新为当前时间">更新</button><button class="btn-del" data-nickname="' + nickEsc + '" data-group="' + gidEsc + '">删除</button></span></td></tr>';
   });
@@ -1252,6 +1433,67 @@ function playerBcHtml(p) {
 function onMonitorGroupChange(sel) {
   monitorGroupSel = sel.value;
   renderMonitor();
+}
+
+// 删除本群的全部监控
+function groupNameOf(gid) {
+  var nm = (groupsStatus[gid] && groupsStatus[gid].name) || "";
+  if (nm) return String(nm);
+  (monitorData || []).some(function(p) {
+    var hit = (p.groups || []).filter(function(x) { return String(x.group_id) === String(gid); })[0];
+    if (hit) { nm = String(hit.group_name || ""); return true; }
+    return false;
+  });
+  return nm;
+}
+
+async function purgeGroupMonitor(btnEl) {
+  var gid = monitorGroupSel;
+  if (!gid) return;
+  var label = groupDisplayLabel(gid, groupNameOf(gid));
+  // 插件页跑在 iframe 沙箱里（sandbox 没给 allow-modals），confirm() 会被静默拦掉，所以改成点两次确认
+  if (btnEl && !btnEl.dataset.confirmed) {
+    btnEl.dataset.confirmed = "1";
+    btnEl.dataset.oldText = btnEl.textContent;
+    btnEl.textContent = "确认删除「" + label + "」的监控？";
+    btnEl.classList.add("is-confirm");
+    setTimeout(function() {
+      if (btnEl.dataset.confirmed) {
+        delete btnEl.dataset.confirmed;
+        btnEl.textContent = btnEl.dataset.oldText || "🗑 删除本群监控";
+        btnEl.classList.remove("is-confirm");
+      }
+    }, 4000);
+    return;
+  }
+  if (btnEl) {
+    delete btnEl.dataset.confirmed;
+    btnEl.classList.remove("is-confirm");
+    btnEl.textContent = "删除中...";
+    btnEl.disabled = true;
+  }
+  var restore = function() {
+    if (!btnEl) return;
+    btnEl.textContent = btnEl.dataset.oldText || "🗑 删除本群监控";
+    btnEl.disabled = false;
+  };
+  try {
+    await window.AstrBotPluginPage.ready();
+    var resp = await window.AstrBotPluginPage.apiPost("api/group_purge", {group_id: gid});
+    if (resp && resp.ok === false) {
+      showToast("❌ " + (resp.message || "删除失败"), false);
+      restore();
+      return;
+    }
+    showToast("✅ " + ((resp && resp.message) || "已删除本群监控"), true);
+    delete groupsStatus[gid];
+    monitorGroupSel = "";
+    loadData();
+    loadGroupsStatus(true).then(function(){ renderMonitor(); });
+  } catch(e) {
+    showToast("❌ " + (e.message || String(e)), false);
+    restore();
+  }
 }
 
 // ── 各群播报开关（三麻 / 东场 / 友人 / 比赛）──
@@ -1324,15 +1566,22 @@ function renderMonitor() {
   var el = document.getElementById("monitor-content");
   if (!el) return;
   var data = monitorData || [];
-  var toolbar = '<div class="toolbar-row"><span>共 <span class="count">' + data.length + '</span> 个监控玩家</span><button class="btn-add" onclick="openAddModal()">＋ 添加玩家</button></div>';
   var tabs = monitorTabsHtml();
+  var oldScroll = el.querySelector(".monitor-scroll");
+  var top = oldScroll ? oldScroll.scrollTop : 0;
+  // 「按群聊」：添加/删除按钮都在「选择群聊」那一行，不再显示「共 N 个监控玩家」
+  if (monitorView === "group") {
+    el.innerHTML = tabs + buildGroupViewHtml();
+    var groupScroll = el.querySelector(".monitor-scroll");
+    if (groupScroll) groupScroll.scrollTop = top;
+    return;
+  }
+  var toolbar = '<div class="toolbar-row"><span>共 <span class="count">' + data.length + '</span> 个监控玩家</span><button class="btn-add" onclick="openAddModal()">＋ 添加玩家</button></div>';
   if (!data.length) {
     el.innerHTML = tabs + toolbar + '<div class="empty">暂无监控玩家<br><span style="font-size:13px;color:#bbb">点击上方按钮或在群内发送 /雀魂播报 &lt;昵称&gt; 添加</span></div>';
     return;
   }
-  var oldScroll = el.querySelector(".monitor-scroll");
-  var top = oldScroll ? oldScroll.scrollTop : 0;
-  el.innerHTML = tabs + toolbar + (monitorView === "group" ? buildGroupViewHtml() : buildPlayerTableHtml());
+  el.innerHTML = tabs + toolbar + buildPlayerTableHtml();
   var sc = el.querySelector(".monitor-scroll");
   if (sc) sc.scrollTop = top;
 }
@@ -1346,6 +1595,7 @@ async function loadData(retry) {
     if (!Array.isArray(data)) data = [];
     monitorData = data;
     await loadGroupSettings();
+    if (monitorView === "group" && Date.now() - _groupsStatusAt > 60000) await loadGroupsStatus(false);
     renderMonitor();
   } catch(e) {
     if (retry < 3) {
@@ -1505,6 +1755,8 @@ var monitorCtxNickname = "";
 
 document.addEventListener("contextmenu", function(e) {
   if (monitorView !== "player") return;
+  // QQ 官方平台：群 openid 无法手输，直接不弹「添加群聊」菜单
+  if (isOfficialPlatformActive()) return;
   var tr = e.target && e.target.closest ? e.target.closest("tr[data-nickname]") : null;
   if (!tr || !tr.closest(".monitor-table")) return;
   e.preventDefault();
@@ -1661,7 +1913,7 @@ async function commitNewGroup(tr, nickname) {
   var existing = (p && p.group_ids) ? p.group_ids.slice() : [];
   if (existing.indexOf(gid) >= 0) {
     removePendingGroupRow(tr);
-    showToast("群号 " + gid + " 已在监控列表中", false);
+    showToast("群聊 " + gid + " 已在监控列表中", false);
     return;
   }
   if (input) input.disabled = true;
@@ -2358,9 +2610,10 @@ function formatSize(bytes) {
 }
 
 // ── 添加监控弹窗 ──
-function openAddModal() {
+function openAddModal(groupId) {
   document.getElementById("add-nickname").value = "";
-  document.getElementById("add-group-id").value = "";
+  // 从「按群聊」点进来时直接把当前群填好
+  document.getElementById("add-group-id").value = groupId ? String(groupId) : "";
   document.getElementById("add-msg").textContent = "";
   document.getElementById("add-msg").className = "modal-msg";
   document.getElementById("add-submit").disabled = false;

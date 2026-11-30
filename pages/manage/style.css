@@ -227,11 +227,20 @@ html.dark .accounts-notice.err{background:#7f1d1d !important;color:#fff !importa
 html.dark .monitor-tab{background:#2a2d31;border-color:#3a3f45;color:#cfd6dd}
 html.dark .monitor-tab:hover{border-color:#60a5fa;color:#93c5fd}
 html.dark .monitor-tab.active{background:#1a56db;border-color:#1a56db;color:#fff}
-.monitor-group-bar{display:flex;align-items:center;gap:10px;margin-bottom:10px}
+.monitor-group-bar{display:flex;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap}
 .monitor-group-bar select{padding:7px 10px;border:1px solid #d0dae8;border-radius:8px;font-size:13px;min-width:280px;max-width:520px;background:#fff;color:#333 !important}
-.monitor-group-bar select option{background:#fff !important;color:#333 !important}
+.monitor-group-bar select option{background:#fff !important;color:#333}
 html.dark .monitor-group-bar select{background:#2a2d31;border-color:#3a3f45;color:#cfd6dd !important}
-html.dark .monitor-group-bar select option{background:#2a2d31 !important;color:#cfd6dd !important}
+html.dark .monitor-group-bar select option{background:#2a2d31 !important;color:#cfd6dd}
+.monitor-group-bar .bar-spacer{flex:1 1 auto}
+.btn-purge{background:#fff;color:#c62828;border:1px solid #f0bcbc;padding:7px 14px;border-radius:8px;cursor:pointer;font-size:13px;font-weight:500;transition:all .15s}
+.btn-purge:hover{background:#fdecec;border-color:#e28282}
+html.dark .btn-purge{background:#2a2d31;border-color:#5c3030;color:#ef9a9a}
+html.dark .btn-purge:hover{background:#3a2323}
+.btn-purge.is-confirm{background:#c62828;border-color:#c62828;color:#fff}
+.btn-purge.is-confirm:hover{background:#b71c1c;border-color:#b71c1c}
+html.dark .btn-purge.is-confirm{background:#c62828;border-color:#c62828;color:#fff}
+html.dark .btn-purge.is-confirm:hover{background:#b71c1c;border-color:#b71c1c}
 .monitor-group-switch{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:-2px 0 12px}
 .grp-bc-btn{padding:5px 12px;border:1px solid #d0dae8;border-radius:999px;background:#f4f7fb;color:#666;font-size:12px;cursor:pointer;transition:all .15s}
 .grp-bc-btn:hover{border-color:#1a56db;color:#1a56db}
@@ -304,6 +313,7 @@ html.dark .btn-friend-del:hover{background:#991b1b !important;border-color:#b91c
 .config-section h3{font-size:15px;color:#3a5a8c;margin-bottom:12px;padding-bottom:8px;border-bottom:1px solid #e8ecf1}
 .config-row{display:flex;align-items:center;margin-bottom:14px;gap:12px}
 .config-row label{width:160px;flex-shrink:0;font-size:14px;font-weight:500;color:#444}
+.config-row select.wide-select{width:280px;max-width:100%}
 .config-row input[type="number"],.config-row input[type="text"]{padding:8px 12px;border:1.5px solid #d0dae8;border-radius:8px;font-size:14px;outline:none;width:200px;transition:border .15s}
 .config-row input:focus{border-color:#1a56db}
 .config-row .hint{font-size:12px;color:#999;margin-left:4px}
