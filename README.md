@@ -27,7 +27,7 @@ kterna的[雀魂多功能插件](https://github.com/kterna/astrbot_plugin_majsou
 
 ## 当前版本
 
-v1.3.2 (2026-12-03)
+v1.3.1 (2026-12-03)
 
 
 ## 平台适配
