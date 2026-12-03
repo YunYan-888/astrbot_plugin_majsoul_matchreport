@@ -17,6 +17,8 @@
 
 目前可能还有一些bug，如有问题和意见建议欢迎反馈或在[github](https://github.com/YunYan-888/astrbot_plugin_majsoul_matchreport)上提交issue。作者QQ：1361485017
 
+如果觉得插件好用的话，欢迎在我的github上点一个star，这样我就知道大家喜欢我做的插件，这也是我继续更新的动力，谢谢。
+
 
 ### 特别鸣谢
 
@@ -25,7 +27,7 @@ kterna的[雀魂多功能插件](https://github.com/kterna/astrbot_plugin_majsou
 
 ## 当前版本
 
-v1.3.0 (2026-12-01)
+v1.3.2 (2026-12-03)
 
 
 ## 平台适配

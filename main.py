@@ -1,11 +1,21 @@
 import asyncio
 import json
+import os
 import re
+import sys
 import time
 import urllib.parse
 from datetime import datetime
 from typing import Dict, List, Optional, Any, Tuple, Set
 from pathlib import Path
+
+# 插件自带 betterproto 2.0.0b7 运行时（vendored）。
+# AstrBot Core 4.30 起把 python-dateutil 固定在 3.0.0，而 betterproto 2.0.0b7 的
+# 安装元数据要求 python-dateutil<3.0，走 pip 安装会被核心依赖版本保护拦下。
+# 这里把插件目录放到 sys.path 最前面，让 `import betterproto` 直接使用插件内的副本。
+_PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
+if _PLUGIN_DIR not in sys.path:
+    sys.path.insert(0, _PLUGIN_DIR)
 
 import aiohttp
 from quart import jsonify, request
@@ -66,7 +76,7 @@ LOG_DIR_NAME = "query_logs"
 LOG_RETAIN_DAYS = 30          # 日志保留天数默认值（插件设置里可以改，见 LOG_RETAIN_KEY）
 LOG_RETAIN_KEY = "log_retain_days"
 LOG_RETAIN_MAX_DAYS = 3650
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 # 群指令默认名（可在「指令设置」页修改）
 DEFAULT_CMD_ADD = "雀魂播报"
 DEFAULT_CMD_REMOVE = "删除播报"
@@ -1209,6 +1219,46 @@ def _head_player_count(head: Any) -> int:
         return max(total, len(players))
     except TypeError:
         return total
+
+
+def _is_sanma_game(head: Any, mode_id: int = 0) -> bool:
+    """这一局是不是三麻。
+
+    段位场 / 乱斗的 mode_id 是准的，直接按表判断；友人场、比赛场、人机的
+    mode_id 一律是 0，只能看实际人数（accounts + robots）。否则三麻会被
+    当成四麻，和牌播报门槛就误用了四麻的「4 番 30 符以上」。
+    """
+    try:
+        mode_id = int(mode_id or 0)
+    except (TypeError, ValueError):
+        mode_id = 0
+    if mode_id in MODE_LABELS:
+        return mode_id in THREE_PLAYER_MODE_IDS
+    # 牌谱解析本来就是按 result.players 的个数定人数的，这里优先用它；
+    # 没有结果时（还没结束）再退回 accounts + robots。
+    result = _obj_field(head, "result", None)
+    players = _obj_field(result, "players", None) or []
+    if players:
+        return len(players) == 3
+    return _head_player_count(head) == 3
+
+
+def _paipu_head_sanma(raw: Any) -> bool:
+    """从牌谱头部再认一次这局是不是三麻（播报门槛的兜底）。
+
+    牌谱头部的 mode_id 和实时的 head 是同一份数据；这里主要是防止上游把
+    mode_id 丢了（友人场/比赛场是 0）时，三麻被当成四麻播报。
+    """
+    head = raw.get("head") if isinstance(raw, dict) else None
+    if not isinstance(head, dict):
+        return False
+    config = head.get("config") if isinstance(head.get("config"), dict) else {}
+    meta = config.get("meta") if isinstance(config.get("meta"), dict) else {}
+    try:
+        mode_id = int(meta.get("mode_id") or 0)
+    except (TypeError, ValueError):
+        mode_id = 0
+    return _is_sanma_game(head, mode_id)
 
 
 def friend_mode_name(head: Any) -> str:
@@ -2771,6 +2821,9 @@ class MajsoulMonitorPlugin(Star):
         # 这个群最近是哪个 OneBot 连接收到的：{群号: 平台实例 id}
         # 数据上所有 OneBot 共用一套，但发消息要挑「确实在群里」的那个连接
         self._group_event_pid: Dict[str, str] = {}
+        # 每个群最近一条用户消息的 msg_id，主动消息没权限时改成被动回复
+        # {群号: {"id": msg_id, "at": 收到时间, "used": 已用于被动回复的次数}}
+        self._group_last_msg: Dict[str, Dict[str, Any]] = {}
 
     # ── 生命周期 ──────────────────────────────────────
     async def initialize(self):
@@ -4014,7 +4067,7 @@ class MajsoulMonitorPlugin(Star):
         accounts = list(getattr(head, "accounts", []) or [])
         name_by_seat = {int(a.seat): str(getattr(a, "nickname", "") or "") for a in accounts}
         id_by_seat = {int(a.seat): int(getattr(a, "account_id", 0) or 0) for a in accounts}
-        use_level3 = mode_id in THREE_PLAYER_MODE_IDS
+        use_level3 = _is_sanma_game(head, mode_id)
         level_by_seat = {}
         for acc in accounts:
             seat = int(getattr(acc, "seat", -1))
@@ -5367,7 +5420,15 @@ class MajsoulMonitorPlugin(Star):
         # 6. 发送通知
         group_ids = [g for g in info.get("group_ids", []) if not self._group_expired(info, g)]
         try:
-            await self._send_notification(message, group_ids)
+            send_ok = await self._send_notification(message, group_ids)
+            if not send_ok:
+                self._write_query_log(
+                    nickname,
+                    "播报失败",
+                    "发送被平台拒绝（机器人可能没有主动消息权限）| " + message.replace("\n", " | "),
+                    level="ERROR",
+                )
+                return
             log_level = "ERROR" if "对局详情暂不可用" in message else "INFO"
             self._write_query_log(nickname, "播报成功", message.replace("\n", " | "), level=log_level)
         except Exception as e:
@@ -5485,7 +5546,7 @@ class MajsoulMonitorPlugin(Star):
         mode_id = int(
             getattr(getattr(getattr(head, "config", None), "meta", None), "mode_id", 0) or 0
         )
-        sanma = mode_id in THREE_PLAYER_MODE_IDS
+        sanma = _is_sanma_game(head, mode_id)
         before_level = None
         for acc in list(getattr(head, "accounts", []) or []):
             if int(getattr(acc, "seat", -1)) == seat:
@@ -5661,9 +5722,12 @@ class MajsoulMonitorPlugin(Star):
         # 友人场/比赛场：段位和近期战绩都只统计段位场，这两种房间不显示
         unranked = bool(room_label)
         # 每个座位这局用的段位（三麻看 level3），用来决定 pt 是整数还是魂天的小数
-        sanma = int(
-            getattr(getattr(getattr(head, "config", None), "meta", None), "mode_id", 0) or 0
-        ) in THREE_PLAYER_MODE_IDS
+        mode_raw = getattr(getattr(getattr(head, "config", None), "meta", None), "mode_id", 0)
+        try:
+            mode_int = int(mode_raw or 0)
+        except (TypeError, ValueError):
+            mode_int = 0
+        sanma = _is_sanma_game(head, mode_int)
         level_by_seat: Dict[int, int] = {}
         score_by_seat: Dict[int, int] = {}
         for acc in accounts:
@@ -5744,11 +5808,6 @@ class MajsoulMonitorPlugin(Star):
             if si["ranks"]:
                 lines.append(f"近期战绩：[{''.join(si['ranks'][:10])}]")
 
-        mode_raw = getattr(getattr(getattr(head, "config", None), "meta", None), "mode_id", 0)
-        try:
-            mode_int = int(mode_raw or 0)
-        except (TypeError, ValueError):
-            mode_int = 0
         # MODE_LABELS 同时覆盖四麻/三麻，避免三麻对局被写成「四人对局」；
         # 非段位场（友人场/比赛场）直接用房间性质+房间号/比赛场ID 覆盖这里。
         room_name = room_label or MODE_LABELS.get(mode_int) or FOUR_PLAYER_MODES.get(str(mode_int)) or "对局"
@@ -5800,6 +5859,9 @@ class MajsoulMonitorPlugin(Star):
         """
         if not raw or not players:
             return message
+        # 门槛以这局实际人数为准：head 里的 mode_id 丢了（友人场/比赛场是 0）也不能
+        # 把三麻当成四麻，否则 4 番 30 符会被当成四麻成绩播出来。
+        sanma = head_sanma or _paipu_head_sanma(raw)
         try:
             if len(players) > 1:
                 seats_map: Dict[int, str] = {}
@@ -5813,14 +5875,14 @@ class MajsoulMonitorPlugin(Star):
                         continue
                     if seat_no >= 0:
                         seats_map[seat_no] = str(p.get("nickname") or "")
-                wins, deals = _paipu_merged_events(raw, seats_map, head_sanma)
+                wins, deals = _paipu_merged_events(raw, seats_map, sanma)
             else:
                 seat_no = players[0].get("seat")
                 try:
                     seat_no = int(seat_no) if seat_no is not None else -1
                 except (TypeError, ValueError):
                     seat_no = -1
-                wins, deals = _paipu_player_events(raw, seat_no, head_sanma)
+                wins, deals = _paipu_player_events(raw, seat_no, sanma)
         except Exception as exc:  # noqa: BLE001
             # 新玩法的牌谱结构可能和预期不一样，这里失败只影响和牌/放铳两行，别丢整条播报
             logger.warning(
@@ -5884,7 +5946,7 @@ class MajsoulMonitorPlugin(Star):
             head_mode = int(getattr(getattr(getattr(head, "config", None), "meta", None), "mode_id", 0) or 0)
         except (TypeError, ValueError):
             head_mode = 0
-        head_sanma = head_mode in THREE_PLAYER_MODE_IDS
+        head_sanma = _is_sanma_game(head, head_mode)
         if head_mode and head_mode not in MODE_LABELS and head_mode not in FOUR_PLAYER_MODES:
             # 本地还没有这个玩法的房间名（比如新上线的模式），记一条日志方便补表
             self._write_query_log(
@@ -6142,32 +6204,52 @@ class MajsoulMonitorPlugin(Star):
                 message += "\n" + expiry_warning
 
             label = "、".join(str(p["nickname"]) for p in group_list)
-            await self._send_notification(message, [gid_s])
+            send_ok = await self._send_notification(message, [gid_s])
             # 群名：QQ 官方群没有 get_group()，写日志前补一次接口查询
             await self._ensure_group_name(group_id=gid_s)
             paipu_note = self._paipu_problem_note(raw)
-            self._write_query_log(
-                label,
-                "播报成功",
-                f"群 {gid_s} | " + message.replace("\n", " | ") + paipu_note,
-                level="INFO",
-            )
-            logger.info(
-                f"[MajsoulMonitor] 已播报 {label} 的对局 {uuid}（{primary['rank']}位）到群 {gid_s}"
-            )
+            if send_ok:
+                self._write_query_log(
+                    label,
+                    "播报成功",
+                    f"群 {gid_s} | " + message.replace("\n", " | ") + paipu_note,
+                    level="INFO",
+                )
+                logger.info(
+                    f"[MajsoulMonitor] 已播报 {label} 的对局 {uuid}（{primary['rank']}位）到群 {gid_s}"
+                )
+            else:
+                self._write_query_log(
+                    label,
+                    "播报失败",
+                    f"群 {gid_s} | 发送被平台拒绝（常见原因：机器人没有主动消息权限，"
+                    "或该群最近 60 分钟内没有用户消息可用于被动回复）| "
+                    + message.replace("\n", " | ") + paipu_note,
+                    level="ERROR",
+                )
+                logger.warning(
+                    f"[MajsoulMonitor] 播报失败 {label} 的对局 {uuid}（{primary['rank']}位）到群 "
+                    f"{self._log_group_names(gid_s)}：平台拒绝了这条消息"
+                )
             # 役满 / 段位变动的补充消息
             for extra_text, extra_image in extras:
                 try:
-                    await self._send_notification(extra_text, [gid_s])
+                    extra_ok = await self._send_notification(extra_text, [gid_s])
                     self._write_query_log(
                         label,
-                        "追加播报",
+                        "追加播报" if extra_ok else "追加播报失败",
                         f"群 {gid_s} | " + extra_text.replace("\n", " | "),
-                        level="INFO",
+                        level="INFO" if extra_ok else "ERROR",
                     )
-                    logger.info(
-                        f"[MajsoulMonitor] 已追加播报 {label} 到群 {gid_s}：{extra_text.splitlines()[0]}"
-                    )
+                    if extra_ok:
+                        logger.info(
+                            f"[MajsoulMonitor] 已追加播报 {label} 到群 {gid_s}：{extra_text.splitlines()[0]}"
+                        )
+                    else:
+                        logger.warning(
+                            f"[MajsoulMonitor] 追加播报失败 {label} 到群 "
+                            f"{self._log_group_names(gid_s)}：平台拒绝了这条消息"
+                        )
                     if extra_image:
                         sent = await self._send_image(extra_image, [gid_s])
                         self._write_query_log(
@@ -6713,49 +6795,101 @@ class MajsoulMonitorPlugin(Star):
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"[MajsoulMonitor] 记录群所属平台实例失败: {exc}")
 
-    async def _send_chain(self, components: List[Any], group_ids: List[str]):
-        """把一组消息组件发到群（OneBot 群号与 QQ 官方 group_openid 都支持）。"""
+    async def _send_chain(self, components: List[Any], group_ids: List[str]) -> bool:
+        """把一组消息组件发到群（OneBot 群号与 QQ 官方 group_openid 都支持）。
+
+        返回是否所有群都发送成功：调用方据此决定日志里写「播报成功」还是「播报失败」。
+        """
         from astrbot.core.message.components import Plain
         from astrbot.core.message.message_event_result import MessageChain
 
         if not group_ids:
             logger.info("[MajsoulMonitor] 无群号，跳过发送")
-            return
+            return False
         if not self._plugin_active():
             logger.info("[MajsoulMonitor] 选中的平台实例未启用，跳过发送")
-            return
+            return False
+        all_ok = True
         for gid in group_ids:
             session, qq_official = self._session_for_group(str(gid))
             if not session:
+                all_ok = False
                 continue
             try:
                 if qq_official:
-                    await self._send_qq_official(session, list(components), Plain, MessageChain)
+                    if not await self._send_qq_official(session, list(components), Plain, MessageChain):
+                        all_ok = False
                 else:
                     logger.info(f"[MajsoulMonitor] Sending to session: {session}")
-                    await self._send_chain_once(session, MessageChain(chain=list(components)))
+                    if not await self._send_chain_once(session, MessageChain(chain=list(components))):
+                        all_ok = False
             except Exception as e:
+                all_ok = False
                 logger.warning(f"[MajsoulMonitor] 发送到群 {self._log_group_names(gid)} 失败: {e}", exc_info=True)
+        return all_ok
 
     async def _send_qq_official(
         self, session: str, components: List[Any], plain_cls: Any, chain_cls: Any
-    ) -> None:
+    ) -> bool:
         """QQ 官方机器人：去掉 URL、必要时分段，并强制用纯文本发送。"""
         texts = [str(getattr(c, "text", "") or "") for c in components if isinstance(c, plain_cls)]
         media = [c for c in components if not isinstance(c, plain_cls)]
         text = self._strip_urls_for_qq("".join(texts))
+        all_ok = True
         for index, chunk in enumerate(self._split_text(text, self._qq_official_text_limit())):
             if index:
                 await asyncio.sleep(0.6)  # 主动消息有频控，别连着轰
             chain = chain_cls(chain=[plain_cls(chunk)])
             self._mark_plain_chain(chain)
-            await self._send_chain_once(session, chain)
+            if not await self._send_chain_once(session, chain):
+                # 主动消息没权限（40034105）或被平台拒绝：改走被动回复（带 msg_id）
+                if not await self._qq_official_passive_send(session, chunk):
+                    all_ok = False
         for index, component in enumerate(media):
             if index or text:
                 await asyncio.sleep(0.6)
             chain = chain_cls(chain=[component])
             self._mark_plain_chain(chain)
-            await self._send_chain_once(session, chain)
+            if not await self._send_chain_once(session, chain):
+                all_ok = False
+        return all_ok
+
+    async def _qq_official_passive_send(self, session: str, text: str) -> bool:
+        """用最近一条群消息的 msg_id 做被动回复（只有 60 分钟 / 每条消息 5 次）。"""
+        gid = session.rsplit(":", 1)[-1]
+        rec = self._group_last_msg.get(gid) or {}
+        msg_id = str(rec.get("id") or "")
+        if not msg_id or not text:
+            return False
+        if time.time() - float(rec.get("at") or 0) > 55 * 60:
+            return False
+        used = int(rec.get("used") or 0)
+        if used >= 4:
+            return False
+        platform = self._find_platform(platform_id=session.split(":", 1)[0])
+        api = None
+        for holder in (getattr(platform, "client", None), platform, getattr(platform, "api", None)):
+            candidate = getattr(holder, "api", None) or holder
+            if candidate is not None and hasattr(candidate, "post_group_message"):
+                api = candidate
+                break
+        if api is None:
+            logger.info("[MajsoulMonitor] 当前平台没有 post_group_message，无法被动回复")
+            return False
+        rec["used"] = used + 1
+        self._group_last_msg[gid] = rec
+        try:
+            await api.post_group_message(
+                group_openid=gid,
+                content=text[:2000],
+                msg_id=msg_id,
+                msg_seq=used + 1,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.info(f"[MajsoulMonitor] 被动回复 {self._log_group_names(gid)} 失败: {exc}")
+            return False
+        logger.info(f"[MajsoulMonitor] 主动消息被拒，已改用被动回复发到 {self._log_group_names(gid)}")
+        return True
 
     async def _send_chain_once(self, session: str, chain: Any) -> bool:
         logger.info(f"[MajsoulMonitor] Sending to session: {session}")
@@ -6770,11 +6904,11 @@ class MajsoulMonitorPlugin(Star):
             logger.info(f"[MajsoulMonitor] send_message result={result} for {session}")
         return result is not False
 
-    async def _send_notification(self, message: str, group_ids: List[str]):
-        """通过 AstrBot 消息平台发送通知"""
+    async def _send_notification(self, message: str, group_ids: List[str]) -> bool:
+        """通过 AstrBot 消息平台发送通知，返回是否全部发送成功"""
         from astrbot.core.message.components import Plain
         logger.info(f"[MajsoulMonitor] _send_notification called, group_ids={self._log_group_names('、'.join(str(x) for x in group_ids))}, msg_len={len(message)}")
-        await self._send_chain([Plain(message)], group_ids)
+        return await self._send_chain([Plain(message)], group_ids)
 
     async def _send_image(self, path: str, group_ids: List[str]) -> bool:
         """发送一张本地图片。"""
@@ -6782,8 +6916,7 @@ class MajsoulMonitorPlugin(Star):
         if component is None:
             return False
         logger.info(f"[MajsoulMonitor] 发送图片 {path}")
-        await self._send_chain([component], group_ids)
-        return True
+        return await self._send_chain([component], group_ids)
 
     def _yakuman_image(self, uuid: str, index: int, event: Dict[str, Any]) -> Optional[str]:
         """把役满和的那手牌拼成图片（缓存在 plugin_data/review/yakuman 下）。"""
@@ -6964,6 +7097,14 @@ class MajsoulMonitorPlugin(Star):
         # 唯一性：只处理选中机器人收到的指令；选中的机器人停用时整个插件不响应
         if not self._is_active_instance_event(event):
             return
+        # 记下这个群最近一条消息的 msg_id：主动消息没权限时（40034105）改成被动回复
+        try:
+            track_gid = str(getattr(event, "get_group_id", lambda: "")() or "").strip()
+            track_mid = str(getattr(getattr(event, "message_obj", None), "message_id", "") or "").strip()
+            if track_gid and track_mid and self._is_qq_official_group(track_gid):
+                self._group_last_msg[track_gid] = {"id": track_mid, "at": time.time(), "used": 0}
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[MajsoulMonitor] 记录群消息 msg_id 失败: {exc}")
         text = (getattr(event, "message_str", "") or "").strip()
         if not text:
             return
