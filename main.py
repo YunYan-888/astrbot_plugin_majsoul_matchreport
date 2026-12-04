@@ -76,13 +76,25 @@ LOG_DIR_NAME = "query_logs"
 LOG_RETAIN_DAYS = 30          # 日志保留天数默认值（插件设置里可以改，见 LOG_RETAIN_KEY）
 LOG_RETAIN_KEY = "log_retain_days"
 LOG_RETAIN_MAX_DAYS = 3650
-VERSION = "1.3.1"
+# 数据保留：战绩场数、本地牌谱缓存天数（0 = 不清理；改这两项不用重载插件）
+STATS_RETAIN_KEY = "stats_retain_games"
+PAIPU_RETAIN_KEY = "paipu_retain_days"
+PAIPU_RETAIN_DAYS = 30        # 与 review/state_monitor.py 的 PAIPU_RETAIN_DAYS 保持一致
+PAIPU_RETAIN_MAX_DAYS = 3650
+VERSION = "1.4.0"
 # 群指令默认名（可在「指令设置」页修改）
 DEFAULT_CMD_ADD = "雀魂播报"
 DEFAULT_CMD_REMOVE = "删除播报"
 DEFAULT_CMD_LIST = "雀魂播报列表"
 DEFAULT_CMD_HELP = "雀魂播报帮助"
 DEFAULT_CMD_PAIPU = "雀魂牌谱"
+DEFAULT_CMD_STATS = "近期数据"
+# /近期数据 默认看最近多少场；不设上限，参数超过库里保存的场数就按实际场数算
+DEFAULT_STATS_LIMIT = 100
+# /近期数据 不写四麻/三麻时的默认模式（False = 四麻）
+DEFAULT_STATS_SANMA = False
+# 每个玩家保留多少场战绩（插件设置页 stats_retain_games 的默认值）
+DEFAULT_STATS_KEEP = 100
 # 各群独立开关的四类播报指令默认名（可在「指令设置」页修改）
 DEFAULT_CMD_THREE = "三麻播报"
 DEFAULT_CMD_EAST = "东场播报"
@@ -1533,7 +1545,6 @@ def format_paipu_summary(raw: Dict, game_id: str = "") -> str:
         dealer_seat = _paipu_dealer_seat(entry, len(names) or 4)
         lines.append("")
         lines.append(f"[{idx}] {label}")
-        lines.append("  开始点数：" + _paipu_scores(names, scores))
         result = entry[-1] if entry else []
         if not isinstance(result, list) or not result:
             lines.append("  结果：无记录")
@@ -1596,6 +1607,52 @@ def format_paipu_summary(raw: Dict, game_id: str = "") -> str:
         lines.append("")
         lines.append("最终点数：" + " / ".join(f"{name}:{point}" for point, name in rows))
     return "\n".join(lines)
+
+
+def split_paipu_summary(raw: Dict, game_id: str = "", limit: int = 3500) -> List[str]:
+    """把牌谱回放拆成若干条消息，只在「小局之间」断开。
+
+    一小局的开始/和牌/役种/结束点数不会跨两条消息；单小局本身超过 limit 时
+    也整局发出去，不从中间劈开。
+    """
+    limit = max(500, int(limit or 0))
+    text = format_paipu_summary(raw, game_id)
+    if len(text) <= limit:
+        return [text]
+    cont_title = "🀄 牌谱回放（续）" + (f"：{game_id}" if game_id else "")
+    header: List[str] = []
+    blocks: List[List[str]] = []
+    footer: List[str] = []
+    for line in text.split("\n"):
+        if line.startswith("最终点数："):
+            footer = [line]
+            continue
+        if re.match(r"^\[\d+\] ", line):
+            blocks.append([line])
+            continue
+        if blocks and not footer:
+            blocks[-1].append(line)
+        elif not blocks:
+            header.append(line)
+    parts: List[str] = []
+    current = "\n".join(header).strip("\n")
+    for block in blocks:
+        chunk = "\n".join(block).strip("\n")
+        candidate = f"{current}\n\n{chunk}" if current else chunk
+        if len(candidate) <= limit:
+            current = candidate
+            continue
+        parts.append(current)
+        current = f"{cont_title}\n\n{chunk}"
+    if footer:
+        footer_text = "\n\n" + "\n".join(footer)
+        if len(current) + len(footer_text) <= limit:
+            current += footer_text
+        else:
+            parts.append(current)
+            current = cont_title + footer_text
+    parts.append(current)
+    return [part.strip("\n") for part in parts if part.strip()]
 
 
 def _paipu_han(point: str, yaku: List[str]) -> int:
@@ -2827,10 +2884,6 @@ class MajsoulMonitorPlugin(Star):
 
     # ── 生命周期 ──────────────────────────────────────
     async def initialize(self):
-        try:
-            self._migrate_command_names()
-        except Exception as exc:
-            logger.warning(f"[MajsoulMonitor] 迁移指令名异常: {exc}")
         # 先确定「用哪个平台实例」，再读数据（监控/开关/群名都按实例分目录存）
         try:
             ui_settings = load_ui_settings()
@@ -2907,37 +2960,6 @@ class MajsoulMonitorPlugin(Star):
         except Exception as exc:
             logger.debug(f"[MajsoulMonitor] 启动同步群名失败: {exc}")
 
-    def _migrate_command_names(self) -> None:
-        """把旧版默认指令名换成新的：雀魂播报+ → 雀魂播报，雀魂播报- → 删除播报。
-
-        只改「还是旧默认值」的配置；用户自己改过的名字保持不动。
-        """
-        legacy = {
-            "cmd_add_name": ("雀魂播报+", DEFAULT_CMD_ADD),
-            "cmd_remove_name": ("雀魂播报-", DEFAULT_CMD_REMOVE),
-        }
-        changed = []
-        for key, (old_name, new_name) in legacy.items():
-            if str(self.config.get(key) or "").strip() == old_name:
-                self.config[key] = new_name
-                changed.append(f"{key}: {old_name} -> {new_name}")
-        if not changed:
-            return
-        try:
-            cfg_path = _plugin_config_path()
-            existing = {}
-            if cfg_path.exists():
-                existing = json.loads(cfg_path.read_text(encoding="utf-8-sig") or "{}")
-            if not isinstance(existing, dict):
-                existing = {}
-            existing["cmd_add_name"] = str(self.config.get("cmd_add_name", DEFAULT_CMD_ADD))
-            existing["cmd_remove_name"] = str(self.config.get("cmd_remove_name", DEFAULT_CMD_REMOVE))
-            cfg_path.parent.mkdir(parents=True, exist_ok=True)
-            cfg_path.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
-        except Exception as exc:
-            logger.warning(f"[MajsoulMonitor] 写回指令名失败: {exc}")
-        logger.info(f"[MajsoulMonitor] 指令名已更新: {'；'.join(changed)}")
-
     def _server_url(self) -> str:
         """当前选择的雀魂区服入口（jp=日服，cn=中文服）。"""
         region = str(self.config.get("server_region") or "jp").strip().lower()
@@ -2977,6 +2999,8 @@ class MajsoulMonitorPlugin(Star):
             friend_poll_interval=max(10, int(self.config.get("friend_poll_interval", 30))),
             daily_limit=int(self.config.get("daily_paipu_limit", 200)),
             nonfriend_daily_limit=self._cfg_int("nonfriend_daily_limit", NF_DAILY_LIMIT_DEFAULT),
+            # 本地牌谱缓存保留天数（0 = 不清理）
+            paipu_retain_days=self._paipu_retain_days(),
             monitor_three_player=bool(self.config.get("monitor_three_player", True)),
             monitor_east=bool(self.config.get("monitor_east", True)),
             auto_approve_friends=bool(self.config.get("auto_approve_friends", True)),
@@ -4747,6 +4771,8 @@ class MajsoulMonitorPlugin(Star):
             "monitor_contest": bool(self.config.get("monitor_contest", False)),
             "auto_approve_friends": bool(self.config.get("auto_approve_friends", True)),
             "log_retain_days": self._log_retain_days(),
+            "stats_retain_games": self._stats_retain_games(),
+            "paipu_retain_days": self._paipu_retain_days(),
             "admins_id": list(self.config.get("admins_id", [])),
             "platform_instance_id": str(
                 load_active_instance_pref()
@@ -4759,6 +4785,7 @@ class MajsoulMonitorPlugin(Star):
             "cmd_remove_name": self.config.get("cmd_remove_name", DEFAULT_CMD_REMOVE),
             "cmd_list_name": self.config.get("cmd_list_name", DEFAULT_CMD_LIST),
             "cmd_paipu_name": self.config.get("cmd_paipu_name", DEFAULT_CMD_PAIPU),
+            "cmd_stats_name": self.config.get("cmd_stats_name", DEFAULT_CMD_STATS),
             "cmd_help_name": self.config.get("cmd_help_name", DEFAULT_CMD_HELP),
             "cmd_three_name": self.config.get("cmd_three_name", DEFAULT_CMD_THREE),
             "cmd_east_name": self.config.get("cmd_east_name", DEFAULT_CMD_EAST),
@@ -4782,6 +4809,8 @@ class MajsoulMonitorPlugin(Star):
             "monitor_contest": "比赛播报默认开关",
             "auto_approve_friends": "自动同意好友申请",
             "log_retain_days": "日志保存时间",
+            "stats_retain_games": "战绩数据保留场数",
+            "paipu_retain_days": "本地牌谱缓存保留天数",
             "admins_id": "额外授权的管理员",
             "platform_instance_id": "当前平台实例",
             "api_nodes": "牌谱屋查询节点",
@@ -4789,6 +4818,7 @@ class MajsoulMonitorPlugin(Star):
             "cmd_remove_name": "删除指令名",
             "cmd_list_name": "列表指令名",
             "cmd_paipu_name": "牌谱指令名",
+            "cmd_stats_name": "近期数据指令名",
             "cmd_help_name": "帮助指令名",
             "cmd_three_name": "三麻播报指令名",
             "cmd_east_name": "东场播报指令名",
@@ -4922,6 +4952,26 @@ class MajsoulMonitorPlugin(Star):
                 self.config[LOG_RETAIN_KEY] = val
                 changed = True
                 changed_fields.append(LOG_RETAIN_KEY)
+        if STATS_RETAIN_KEY in data:
+            try:
+                val = int(data[STATS_RETAIN_KEY])
+            except (TypeError, ValueError):
+                val = DEFAULT_STATS_KEEP
+            val = max(0, min(10000, val))
+            if val != self._stats_retain_games():
+                self.config[STATS_RETAIN_KEY] = val
+                changed = True
+                changed_fields.append(STATS_RETAIN_KEY)
+        if PAIPU_RETAIN_KEY in data:
+            try:
+                val = int(data[PAIPU_RETAIN_KEY])
+            except (TypeError, ValueError):
+                val = PAIPU_RETAIN_DAYS
+            val = max(0, min(PAIPU_RETAIN_MAX_DAYS, val))
+            if val != self._paipu_retain_days():
+                self.config[PAIPU_RETAIN_KEY] = val
+                changed = True
+                changed_fields.append(PAIPU_RETAIN_KEY)
         # 页面把日志保存时间改小、用户点了「确定」时会带上这个标记，立刻清一次超期日志
         purged = 0
         if data.get("purge_logs"):
@@ -4991,6 +5041,12 @@ class MajsoulMonitorPlugin(Star):
                 self.config["cmd_paipu_name"] = val
                 changed = True
                 changed_fields.append("cmd_paipu_name")
+        if "cmd_stats_name" in data:
+            val = self._clean_cmd_name(data["cmd_stats_name"], DEFAULT_CMD_STATS)
+            if val != str(self.config.get("cmd_stats_name", DEFAULT_CMD_STATS)):
+                self.config["cmd_stats_name"] = val
+                changed = True
+                changed_fields.append("cmd_stats_name")
         for kind in BROADCAST_KINDS:
             key = BROADCAST_CMD_KEYS[kind]
             default = BROADCAST_CMD_DEFAULTS[kind]
@@ -5006,6 +5062,7 @@ class MajsoulMonitorPlugin(Star):
             str(self.config.get("cmd_remove_name", DEFAULT_CMD_REMOVE)),
             str(self.config.get("cmd_list_name", DEFAULT_CMD_LIST)),
             str(self.config.get("cmd_paipu_name", DEFAULT_CMD_PAIPU)),
+            str(self.config.get("cmd_stats_name", DEFAULT_CMD_STATS)),
             str(self.config.get("cmd_help_name", DEFAULT_CMD_HELP)),
         ]
         for kind in BROADCAST_KINDS:
@@ -5038,12 +5095,15 @@ class MajsoulMonitorPlugin(Star):
                     "monitor_contest": bool(self.config.get("monitor_contest", False)),
                     "auto_approve_friends": bool(self.config.get("auto_approve_friends", True)),
                     "log_retain_days": int(self.config.get(LOG_RETAIN_KEY, LOG_RETAIN_DAYS)),
+                    STATS_RETAIN_KEY: self._stats_retain_games(),
+                    PAIPU_RETAIN_KEY: self._paipu_retain_days(),
                     "admins_id": list(self.config.get("admins_id", [])),
                     "api_nodes": list(_API_NODES),
                     "cmd_add_name": str(self.config.get("cmd_add_name", DEFAULT_CMD_ADD)),
                     "cmd_remove_name": str(self.config.get("cmd_remove_name", DEFAULT_CMD_REMOVE)),
                     "cmd_list_name": str(self.config.get("cmd_list_name", DEFAULT_CMD_LIST)),
                     "cmd_paipu_name": str(self.config.get("cmd_paipu_name", DEFAULT_CMD_PAIPU)),
+                    "cmd_stats_name": str(self.config.get("cmd_stats_name", DEFAULT_CMD_STATS)),
                     "cmd_help_name": str(self.config.get("cmd_help_name", DEFAULT_CMD_HELP)),
                     "cmd_three_name": str(self.config.get("cmd_three_name", DEFAULT_CMD_THREE)),
                     "cmd_east_name": str(self.config.get("cmd_east_name", DEFAULT_CMD_EAST)),
@@ -5109,6 +5169,7 @@ class MajsoulMonitorPlugin(Star):
                         auto_approve_friends=bool(self.config.get("auto_approve_friends", True)),
                         nonfriend_daily_limit=self._cfg_int("nonfriend_daily_limit", NF_DAILY_LIMIT_DEFAULT),
                         daily_limit=int(self.config.get("daily_paipu_limit", 200)),
+                        paipu_retain_days=self._paipu_retain_days(),
                         search_urls=self._search_urls(),
                     )
                 except Exception as e:
@@ -5309,6 +5370,14 @@ class MajsoulMonitorPlugin(Star):
         except (TypeError, ValueError):
             days = LOG_RETAIN_DAYS
         return max(1, min(LOG_RETAIN_MAX_DAYS, days))
+
+    def _paipu_retain_days(self) -> int:
+        """本地牌谱缓存保留天数：0 = 不清理；缺省或非法时退回 30 天。"""
+        try:
+            days = int(self.config.get(PAIPU_RETAIN_KEY, PAIPU_RETAIN_DAYS))
+        except (TypeError, ValueError):
+            days = PAIPU_RETAIN_DAYS
+        return max(0, min(PAIPU_RETAIN_MAX_DAYS, days))
 
     async def terminate(self):
         self._running = False
@@ -5918,6 +5987,59 @@ class MajsoulMonitorPlugin(Star):
             return " | 牌谱里没有可解析的动作（和牌/放铳/役满缺失）"
         return ""
 
+    def _save_paipu_stats(self, raw: Optional[Dict]) -> None:
+        """对局结束时把这一局的统计落库（stats/games.jsonl），供 /近期数据 查询。
+
+        只记段位场（build_record 内部过滤友人场/比赛场）；同一 uuid 只写一次，
+        所以同桌多个监控玩家、两个机器人各触发一次都不会重复统计。
+        任何异常都只记日志，绝不能影响正常播报。
+        """
+        if not raw or not isinstance(raw, dict):
+            return
+        try:
+            from review.paipu_stats import append_record, build_record, stats_path
+
+            record = build_record(raw)
+            if not record:
+                return
+            path = stats_path(_plugin_data_dir())
+            if append_record(path, record):
+                logger.info(
+                    f"[MajsoulMonitor] 战绩已记录: {record.get('uuid')} "
+                    f"{record.get('mode_id')} 房间{record.get('room_id')} "
+                    f"{record.get('rounds')} 局"
+                )
+                self._prune_paipu_stats(path)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                f"[MajsoulMonitor] 记录战绩失败: {exc.__class__.__name__}: {exc}",
+                exc_info=True,
+            )
+
+    def _stats_retain_games(self) -> int:
+        """每个玩家保留多少场战绩（插件设置页 stats_retain_games，0 = 不清理）。"""
+        try:
+            value = int(self.config.get("stats_retain_games", DEFAULT_STATS_KEEP))
+        except (TypeError, ValueError):
+            value = DEFAULT_STATS_KEEP
+        return max(0, min(value, 10000))
+
+    def _prune_paipu_stats(self, path: Any) -> None:
+        """每天最多清理一次：每个玩家只留最近 N 场。清理失败不影响播报。"""
+        today = datetime.now().strftime("%Y-%m-%d")
+        if getattr(self, "_stats_prune_day", "") == today:
+            return
+        # 先记日期：清理本身出错也别每局都重试
+        self._stats_prune_day = today
+        try:
+            from review.paipu_stats import prune_records
+
+            removed = prune_records(path, self._stats_retain_games())
+            if removed:
+                logger.info(f"[MajsoulMonitor] 战绩清理：删掉 {removed} 行超出保留场数的旧记录")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[MajsoulMonitor] 清理战绩失败: {exc.__class__.__name__}: {exc}")
+
     async def _on_game_finished(self, head, info: Dict):
         account_id = int(info.get("account_id") or 0)
         nickname = str(info.get("nickname") or "")
@@ -6086,6 +6208,9 @@ class MajsoulMonitorPlugin(Star):
                 raw = await asyncio.wait_for(self._monitor.fetch_paipu_log(uuid), timeout=12)
             except Exception:
                 raw = None
+        # 顺手把这一局记进战绩库：放在「有没有群要播报」判断之前，
+        # 没绑定群、群没开播报的玩家也要统计
+        self._save_paipu_stats(raw)
         # 和牌/放铳的播报门槛：四麻 4 番 30 符以上（满贯及以上也都播），三麻跳满以上
         notice = str(info.get("broadcast_notice") or "")
 
@@ -6747,6 +6872,15 @@ class MajsoulMonitorPlugin(Star):
             limit = self.QQ_OFFICIAL_TEXT_LIMIT
         return max(200, limit)
 
+    def _paipu_summary_limit(self, event: Any) -> int:
+        """牌谱回放每条消息的字数上限：QQ 官方机器人按它的文本上限，其余给 3500。"""
+        try:
+            if self._is_qq_official_event(event):
+                return max(500, self._qq_official_text_limit() - 40)
+        except Exception:  # noqa: BLE001
+            pass
+        return 3500
+
     def _official_reply_text(self, event: Any, text: str) -> str:
         """被动回复的文本：QQ 官方机器人不能带 URL，也太长的会报 40054007。"""
         text = str(text or "")
@@ -7119,7 +7253,8 @@ class MajsoulMonitorPlugin(Star):
         # 最后两个是改名前的旧默认指令名：直接忽略，避免被当成「雀魂播报 + xxx」的参数
         for default_name in (
             DEFAULT_CMD_ADD, DEFAULT_CMD_REMOVE, DEFAULT_CMD_LIST, DEFAULT_CMD_HELP,
-            DEFAULT_CMD_PAIPU, DEFAULT_CMD_THREE, DEFAULT_CMD_EAST, DEFAULT_CMD_FRIEND,
+            DEFAULT_CMD_PAIPU, DEFAULT_CMD_STATS, DEFAULT_CMD_THREE, DEFAULT_CMD_EAST,
+            DEFAULT_CMD_FRIEND,
             DEFAULT_CMD_CONTEST, "雀魂播报+", "雀魂播报-",
         ):
             if self._match_cmd_arg(text, default_name) is not None:
@@ -7146,6 +7281,11 @@ class MajsoulMonitorPlugin(Star):
         paipu_arg = self._match_cmd_arg(text, paipu_name)
         if paipu_arg is not None:
             async for result in self._handle_paipu_command(event, paipu_arg):
+                yield result
+            return
+        stats_arg = self._match_cmd_arg(text, self._stats_cmd_name())
+        if stats_arg is not None:
+            async for result in self._handle_stats_command(event, stats_arg):
                 yield result
             return
         add_arg = self._match_cmd_arg(text, add_name)
@@ -7197,6 +7337,7 @@ class MajsoulMonitorPlugin(Star):
             f"/{remove_name} 玩家昵称或雀魂ID：删除监控",
             f"/{list_name}：查看本群监控列表",
             f"/{paipu_name} 牌谱链接或ID：查看牌谱回放",
+            f"/{self._stats_cmd_name()} 玩家名 [四麻|三麻] [场数]：查看已监控玩家最近战绩",
             f"/{three_name} 开|关：开启/关闭本群三麻播报",
             f"/{east_name} 开|关：开启/关闭本群东场播报",
             f"/{friend_name} 开|关：开启/关闭本群友人场播报",
@@ -7356,10 +7497,9 @@ class MajsoulMonitorPlugin(Star):
             + ("使用本地牌谱缓存（不计数）" if cached else "使用一次调用次数"),
             "INFO",
         )
-        summary = format_paipu_summary(raw, game_id)
-        if len(summary) > 3500:
-            summary = summary[:3500] + "\n…（内容过长，已截断）"
-        yield self._reply(event, summary)
+        # 太长就按小局拆成多条发，不会把一小局劈成两半
+        for part in split_paipu_summary(raw, game_id, self._paipu_summary_limit(event)):
+            yield self._reply(event, part)
 
     async def _handle_custom_list(self, event: AstrMessageEvent):
         """显示本群监控列表（/雀魂播报列表）。"""
@@ -7402,6 +7542,128 @@ class MajsoulMonitorPlugin(Star):
                     )
             lines.append(line)
         yield self._reply(event, "\n".join(lines))
+
+    # ── 近期数据（段位场战绩）────────────────────────────────
+    @staticmethod
+    def _parse_stats_arg(arg: str) -> Tuple[str, bool, int]:
+        """把「昵称 [四麻|三麻] [场数]」拆成（昵称/ID，是否三麻，场数）。
+
+        四麻/三麻不写默认四麻；场数缺省 100、不设上限（超过库里保存的按实际算）；
+        什么都没写返回空昵称。
+        """
+        text = str(arg or "").strip()
+        if not text:
+            return "", DEFAULT_STATS_SANMA, DEFAULT_STATS_LIMIT
+        tokens = text.split()
+        limit = DEFAULT_STATS_LIMIT
+        if tokens:
+            match = re.fullmatch(r"(?:近|最近)?(\d{1,7})\s*(?:场|局)?", tokens[-1])
+            if match:
+                limit = max(1, int(match.group(1)))
+                tokens = tokens[:-1]
+        sanma = DEFAULT_STATS_SANMA
+        if tokens:
+            tail = tokens[-1]
+            if tail in ("三麻", "3麻", "三人"):
+                sanma = True
+                tokens = tokens[:-1]
+            elif tail in ("四麻", "4麻", "四人"):
+                sanma = False
+                tokens = tokens[:-1]
+        return " ".join(tokens).strip(), sanma, limit
+
+    def _stats_cmd_name(self) -> str:
+        return self._clean_cmd_name(self.config.get("cmd_stats_name"), DEFAULT_CMD_STATS)
+
+    def _stats_usage(self) -> str:
+        name = self._stats_cmd_name()
+        return (
+            f"用法：/{name} [玩家名] [四麻|三麻] [场数]\n"
+            "仅统计播报过的战绩数据。\n"
+            f"示例：/{name} 云上归雁 四麻 50，显示最近50场四麻数据。\n"
+            "后面参数可不写，默认四麻和100场"
+        )
+
+    def _stats_targets(self, target: str) -> Tuple[List[str], str]:
+        """昵称/雀魂ID → 监控列表里的 key；只支持已添加监控的玩家。"""
+        if not target:
+            return [], self._stats_usage()
+        if target in self.monitored:
+            return [target], ""
+        for nick, info in self.monitored.items():
+            ids = (
+                str(info.get("account_id") or ""),
+                str(info.get("player_id") or ""),
+            )
+            if target in ids:
+                return [nick], ""
+        fuzzy = [nick for nick in self.monitored if target in nick]
+        if len(fuzzy) == 1:
+            return fuzzy, ""
+        if fuzzy:
+            return [], "匹配到多个玩家：" + "、".join(sorted(fuzzy)[:8]) + "\n请写完整昵称。"
+        return [], "❌ 没有监控这个玩家。战绩只统计已添加监控的玩家。"
+
+    async def _handle_stats_command(self, event: AstrMessageEvent, arg: str = ""):
+        """查看已监控玩家最近 N 场战绩（/近期数据 玩家名 [四麻|三麻] [场数]）。"""
+        # 唯一性：只有选中机器人收到的指令才处理（选中的机器人停用时全部不响应）
+        if not self._is_active_instance_event(event):
+            return
+        arg = (arg or "").strip()
+        await self._log_command_usage(event, self._stats_cmd_name(), arg)
+        target, sanma, limit = self._parse_stats_arg(arg)
+        keys, problem = self._stats_targets(target)
+        if problem:
+            yield self._reply(event, problem)
+            return
+        try:
+            from review.paipu_stats import (
+                aggregate,
+                collect_recent,
+                count_periods,
+                format_report,
+                stats_path,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[MajsoulMonitor] 战绩模块导入失败: {exc}")
+            yield self._reply(event, "⚠️ 战绩模块加载失败，请更新插件后重试。")
+            return
+        accounts: List[int] = []
+        for key in keys[:10]:
+            info = self.monitored.get(key) or {}
+            accounts.append(int(info.get("account_id") or info.get("player_id") or 0))
+        # 从文件末尾倒读、凑够 N 场就停：库里攒到几十万行也不会变慢
+        recent: Dict[int, List[Dict]] = {}
+        periods: Dict[int, Dict] = {}
+        try:
+            path = stats_path(_plugin_data_dir())
+            recent = collect_recent(path, accounts, sanma, limit)
+            periods = count_periods(path, accounts, sanma)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[MajsoulMonitor] 读取战绩失败: {exc}")
+
+        blocks: List[str] = []
+        for key in keys[:10]:
+            info = self.monitored.get(key) or {}
+            acc = int(info.get("account_id") or info.get("player_id") or 0)
+            if not acc:
+                continue
+            name = str(info.get("nickname") or key)
+            stats = aggregate(
+                recent.get(acc) or [], acc, sanma, limit, periods.get(acc) or {}
+            )
+            if stats:
+                blocks.append(format_report(stats))
+            else:
+                label = "三麻" if sanma else "四麻"
+                blocks.append(
+                    f"📭 {name}：还没有{label}段位场对局记录。\n"
+                    "仅统计播报过的对局数据。"
+                )
+        if not blocks:
+            yield self._reply(event, "📭 还没有战绩数据。仅统计播报过的对局数据。")
+            return
+        yield self._reply(event, "\n\n".join(blocks))
 
     def _has_online_account(self) -> bool:
         """有没有账号正登录着；没有就没法搜玩家、也没法播报。"""
@@ -7717,6 +7979,14 @@ class MajsoulMonitorPlugin(Star):
         if not arg:
             arg = self._match_cmd_arg(getattr(event, "message_str", ""), DEFAULT_CMD_PAIPU) or ""
         async for result in self._handle_paipu_command(event, arg):
+            yield result
+
+    @filter.command(DEFAULT_CMD_STATS)
+    async def cmd_stats(self, event: AstrMessageEvent, arg: str = ""):
+        """查看已监控玩家最近 N 场战绩（/近期数据 玩家名 四麻|三麻 场数）"""
+        if not arg:
+            arg = self._match_cmd_arg(getattr(event, "message_str", ""), DEFAULT_CMD_STATS) or ""
+        async for result in self._handle_stats_command(event, arg):
             yield result
 
     @filter.command(DEFAULT_CMD_THREE)

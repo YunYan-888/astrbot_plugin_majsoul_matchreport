@@ -391,7 +391,7 @@ function renderConfig(cfg) {
       '</div>' +
     '</div>' +
     '<div class="config-section">' +
-      '<h3>📄 日志</h3>' +
+      '<h3>📄 日志与数据保留</h3>' +
       '<div class="config-row">' +
         '<label>日志保存时间</label>' +
         '<input type="number" id="cfg-log-days" value="' + _savedLogRetain + '" min="1" max="3650" style="width:76px" onchange="onLogRetainChange(this)" onkeydown="if(event.key===\'Enter\'){event.preventDefault();this.blur();}">' +
@@ -401,6 +401,16 @@ function renderConfig(cfg) {
         '<span class="hint" style="color:#b45309">即将删除超期日志，是否确定？</span>' +
         '<button class="btn-node" onclick="confirmLogPurge()">确定</button>' +
         '<button class="btn-node" onclick="cancelLogPurge()">取消</button>' +
+      '</div>' +
+      '<div class="config-row">' +
+        '<label>战绩数据保留场数</label>' +
+        '<input type="number" id="cfg-stats-keep" value="' + (cfg.stats_retain_games === 0 ? 0 : (cfg.stats_retain_games || 100)) + '" min="0" max="10000" style="width:76px" onchange="markConfigDirty()" onkeydown="if(event.key===\'Enter\'){event.preventDefault();this.blur();}">' +
+        '<span class="hint">场，/' + (cfg.cmd_stats_name || '近期数据') + ' 指令使用，四麻三麻单独计算，0 = 不清理</span>' +
+      '</div>' +
+      '<div class="config-row">' +
+        '<label>牌谱缓存保留天数</label>' +
+        '<input type="number" id="cfg-paipu-days" value="' + (cfg.paipu_retain_days === 0 ? 0 : (cfg.paipu_retain_days || 30)) + '" min="0" max="3650" style="width:76px" onchange="markConfigDirty()" onkeydown="if(event.key===\'Enter\'){event.preventDefault();this.blur();}">' +
+        '<span class="hint">天，0 = 不清理</span>' +
       '</div>' +
     '</div>' +
     '<div class="config-section">' +
@@ -469,6 +479,17 @@ async function saveConfigPage() {
   // 平台列表没加载出来时下拉是空的，跟着提交 "" 会把已经选好的机器人清掉，下次打开就退回第一个（OneBot）
   var instSel = document.getElementById("cfg-platform-instance");
   if (instSel && instSel.value) payload.platform_instance_id = instSel.value;
+  // 数据保留：老版本页面缓存里可能没有这两个输入框，有才提交
+  var statsKeepEl = document.getElementById("cfg-stats-keep");
+  if (statsKeepEl) {
+    var statsKeep = parseInt(statsKeepEl.value, 10);
+    if (!isNaN(statsKeep)) payload.stats_retain_games = statsKeep;
+  }
+  var paipuDaysEl = document.getElementById("cfg-paipu-days");
+  if (paipuDaysEl) {
+    var paipuDays = parseInt(paipuDaysEl.value, 10);
+    if (!isNaN(paipuDays)) payload.paipu_retain_days = paipuDays;
+  }
   try {
     await window.AstrBotPluginPage.ready();
     var resp = await window.AstrBotPluginPage.apiPost("api/config", payload);
@@ -621,24 +642,26 @@ function renderCommands(cfg) {
   var removeName = cfg.cmd_remove_name || "删除播报";
   var listName = cfg.cmd_list_name || "雀魂播报列表";
   var paipuName = cfg.cmd_paipu_name || "雀魂牌谱";
+  var statsName = cfg.cmd_stats_name || "近期数据";
   var helpName = cfg.cmd_help_name || "雀魂播报帮助";
   var threeName = cfg.cmd_three_name || "三麻播报";
   var eastName = cfg.cmd_east_name || "东场播报";
   var friendName = cfg.cmd_friend_name || "友人播报";
   var contestName = cfg.cmd_contest_name || "比赛播报";
   var rows = [
-    {perm: "所有人可用", span: 5, label: "新增监控", id: "cfg-cmd-add", value: addName, hint: "例如：/" + addName + " 云上归雁"},
-    {label: "删除监控", id: "cfg-cmd-remove", value: removeName, hint: "例如：/" + removeName + " 云上归雁"},
-    {label: "查看本群监控列表", id: "cfg-cmd-list", value: listName, hint: ""},
-    {label: "牌谱回放", id: "cfg-cmd-paipu", value: paipuName, hint: "例如：/" + paipuName + " 牌谱链接或ID"},
-    {label: "帮助", id: "cfg-cmd-help", value: helpName, hint: ""},
-    {perm: "仅群管理员", span: 4, label: "三麻播报", id: "cfg-cmd-three", value: threeName, hint: "各群单独开关，例如：/" + threeName + " 开"},
-    {label: "东场播报", id: "cfg-cmd-east", value: eastName, hint: "各群单独开关，例如：/" + eastName + " 关"},
-    {label: "友人播报", id: "cfg-cmd-friend", value: friendName, hint: "各群单独开关，只播报好友的友人场，例如：/" + friendName + " 开"},
-    {label: "比赛播报", id: "cfg-cmd-contest", value: contestName, hint: "各群单独开关，只播报好友的比赛场，例如：/" + contestName + " 开"}
+    {perm: "所有人可用", span: 6, label: "新增监控", id: "cfg-cmd-add", value: addName, example: "/" + addName + " 云上归雁", hint: ""},
+    {label: "删除监控", id: "cfg-cmd-remove", value: removeName, example: "/" + removeName + " 云上归雁", hint: ""},
+    {label: "查看本群监控列表", id: "cfg-cmd-list", value: listName, example: "/" + listName, hint: ""},
+    {label: "牌谱回放", id: "cfg-cmd-paipu", value: paipuName, example: "/" + paipuName + " 牌谱链接或ID", hint: ""},
+    {label: "近期数据", id: "cfg-cmd-stats", value: statsName, example: "/" + statsName + " 云上归雁 四麻 50", hint: ""},
+    {label: "帮助", id: "cfg-cmd-help", value: helpName, example: "/" + helpName, hint: ""},
+    {perm: "仅群管理员", span: 4, label: "三麻播报", id: "cfg-cmd-three", value: threeName, example: "/" + threeName + " 开", hint: "各群单独开关"},
+    {label: "东场播报", id: "cfg-cmd-east", value: eastName, example: "/" + eastName + " 关", hint: "各群单独开关"},
+    {label: "友人播报", id: "cfg-cmd-friend", value: friendName, example: "/" + friendName + " 开", hint: "各群单独开关，只播报好友的友人场"},
+    {label: "比赛播报", id: "cfg-cmd-contest", value: contestName, example: "/" + contestName + " 开", hint: "各群单独开关，只播报好友的比赛场"}
   ];
   var tableHtml = '<table class="cmd-table"><thead><tr>' +
-    '<th style="width:104px">功能</th><th style="width:330px">指令名</th><th style="width:92px">权限</th>' +
+    '<th style="width:104px">功能</th><th style="width:290px">指令名</th><th>示例</th><th style="width:92px">权限</th>' +
     '</tr></thead><tbody>';
   for (var i = 0; i < rows.length; i++) {
     var r = rows[i];
@@ -651,6 +674,7 @@ function renderCommands(cfg) {
       '</div>' +
       (r.hint ? '<span class="cmd-hint">' + esc(r.hint) + '</span>' : '') +
       '</td>';
+    tableHtml += '<td class="cmd-example">' + esc(r.example) + '</td>';
     if (r.perm) {
       tableHtml += '<td class="cmd-perm" rowspan="' + r.span + '">' + esc(r.perm) + '</td>';
     }
@@ -689,6 +713,7 @@ async function saveCommandsPage() {
     cmd_remove_name: document.getElementById("cfg-cmd-remove").value,
     cmd_list_name: document.getElementById("cfg-cmd-list").value,
     cmd_paipu_name: document.getElementById("cfg-cmd-paipu").value,
+    cmd_stats_name: document.getElementById("cfg-cmd-stats").value,
     cmd_help_name: document.getElementById("cfg-cmd-help").value,
     cmd_three_name: document.getElementById("cfg-cmd-three").value,
     cmd_east_name: document.getElementById("cfg-cmd-east").value,

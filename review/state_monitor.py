@@ -383,6 +383,7 @@ class AccountGameMonitor:
         friend_poll_interval: int = FRIEND_POLL_INTERVAL_DEFAULT,
         daily_limit: int = DEFAULT_DAILY_LIMIT,
         nonfriend_daily_limit: int = 2,
+        paipu_retain_days: int = PAIPU_RETAIN_DAYS,
         monitor_three_player: bool = True,
         monitor_east: bool = True,
         auto_approve_friends: bool = True,
@@ -402,6 +403,8 @@ class AccountGameMonitor:
         self.scan_interval = SCAN_INTERVAL
         # 非好友每日播报上限：-1 表示无限制
         self.nonfriend_daily_limit = int(nonfriend_daily_limit)
+        # 本地牌谱缓存（raw json / 役满牌面图）保留天数：0 表示不自动清理
+        self.paipu_retain_days = int(paipu_retain_days)
         self.monitor_three_player = bool(monitor_three_player)
         self.monitor_east = bool(monitor_east)
         self.auto_approve_friends = bool(auto_approve_friends)
@@ -577,6 +580,7 @@ class AccountGameMonitor:
         auto_approve_friends: Optional[bool] = None,
         nonfriend_daily_limit: Optional[int] = None,
         daily_limit: Optional[int] = None,
+        paipu_retain_days: Optional[int] = None,
         search_urls: Optional[List[str]] = None,
     ) -> List[str]:
         """热更新设置：不重连，正在跑的这一轮扫描结束后就生效。
@@ -631,6 +635,15 @@ class AccountGameMonitor:
             if urls and urls != self.search_urls:
                 self.search_urls = urls
                 applied.append("牌谱屋查询节点已更新")
+        if paipu_retain_days is not None:
+            value = max(0, int(paipu_retain_days))
+            if value != int(self.paipu_retain_days):
+                self.paipu_retain_days = value
+                # 改完立刻允许下一轮扫描重新清理，不用等到明天
+                self._paipu_cleanup_day = ""
+                applied.append(
+                    "本地牌谱改为不自动清理" if value <= 0 else f"本地牌谱保留天数改为 {value} 天"
+                )
         if applied:
             self._event("配置更新", "、".join(applied), "INFO")
         return applied
@@ -942,15 +955,19 @@ class AccountGameMonitor:
                 pass
 
     def cleanup_old_paipu(self, force: bool = False) -> int:
-        """删除超过 PAIPU_RETAIN_DAYS 天的本地牌谱缓存（raw json 和役满牌面图）。
+        """删除超过保留天数的本地牌谱缓存（raw json 和役满牌面图）。
 
+        保留天数由插件设置页的 ``paipu_retain_days`` 决定（默认 30，0 = 不清理）；
         每天最多清理一次；启动后的第一轮扫描也会触发一次（新实例 _paipu_cleanup_day 为空）。
         """
+        days = int(getattr(self, "paipu_retain_days", PAIPU_RETAIN_DAYS) or 0)
+        if days <= 0:
+            return 0
         today = datetime.now().date().isoformat()
         if not force and self._paipu_cleanup_day == today:
             return 0
         self._paipu_cleanup_day = today
-        cutoff = time.time() - PAIPU_RETAIN_DAYS * 86400
+        cutoff = time.time() - days * 86400
         roots = (
             self.data_dir / "review" / "paipu",
             self.data_dir / "review" / "yakuman",
@@ -970,7 +987,7 @@ class AccountGameMonitor:
                 except Exception as exc:
                     logger.warning(f"[MajsoulMonitor] 清理旧牌谱失败 {f.name}: {exc}")
         if removed:
-            self._event("清理牌谱", f"已清理 {removed} 个超过 {PAIPU_RETAIN_DAYS} 天的本地牌谱文件", "INFO")
+            self._event("清理牌谱", f"已清理 {removed} 个超过 {days} 天的本地牌谱文件", "INFO")
         return removed
 
     # ── 生命周期 ──────────────────────────────────────────

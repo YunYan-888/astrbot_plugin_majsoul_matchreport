@@ -111,6 +111,18 @@
         "hint": "查询日志保留多少天，超期自动清理。",
         "invisible": true
     },
+    "stats_retain_games": {
+        "description": "战绩数据保留场数（/近期数据 指令使用，四麻三麻单独计算）",
+        "type": "int",
+        "default": 100,
+        "hint": "每局结束会往 stats/games.jsonl 记一行，超过这个场数的旧记录每天自动清理一次。填 0 表示不清理（文件会一直变大）。"
+    },
+    "paipu_retain_days": {
+        "description": "本地牌谱缓存保留天数（raw json / 役满牌面图）",
+        "type": "int",
+        "default": 30,
+        "hint": "超过这个天数的 review/paipu、review/yakuman 文件每天自动清理一次。填 0 表示不清理（400 局/天时 30 天约 540MB）。"
+    },
     "admins_id": {
         "description": "额外授权的管理员",
         "type": "list",
@@ -164,6 +176,13 @@
         "description": "牌谱回放指令名",
         "type": "string",
         "default": "雀魂牌谱",
+        "hint": "在插件 UI 的「指令设置」里修改。",
+        "invisible": true
+    },
+    "cmd_stats_name": {
+        "description": "近期数据（段位场战绩）指令名",
+        "type": "string",
+        "default": "近期数据",
         "hint": "在插件 UI 的「指令设置」里修改。",
         "invisible": true
     },
