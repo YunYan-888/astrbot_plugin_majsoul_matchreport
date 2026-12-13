@@ -5,8 +5,8 @@
   ``append_record``，只记段位场（mode_id 在段位场表里、room_id=0、contest_uid=0）；
 - 查询：``/近期数据`` 从 ``stats/games.jsonl`` 末尾倒读，凑够 N 场就停，不联网、不重解析牌谱；
 - 三麻 / 四麻分开存（记录里带 ``sanma``），查询时也分开算；
-- 保留：``prune_records`` 按「每个玩家四麻/三麻各最近 N 场」删旧行（main.py 每天第一局后
-  跑一次，N 取插件设置页的 ``stats_retain_games``，默认 100，0 = 不清理）；
+- 保留：``prune_records`` 删除「既不在每个玩家四麻/三麻最近 N 场内、又早于最近 30 天」的旧行
+  （main.py 每天第一局后跑一次，N 取插件设置页的 ``stats_retain_games``，默认 100，0 = 不清理）；
 - 口径定死在 record 里：改口径时把 ``SCHEMA_VERSION`` 加一、旧文件改名即可。
 
 口径（与雀魂牌谱里的数据一致，不要按天凤惯例另算）：
@@ -31,6 +31,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "DEFAULT_LIMIT",
     "MAX_LIMIT",
+    "DEFAULT_RECENT_DAYS",
     "MODE_LABELS",
     "build_record",
     "append_record",
@@ -49,6 +50,7 @@ SCHEMA_VERSION = 1
 DEFAULT_LIMIT = 50
 MAX_LIMIT = 200
 DEFAULT_KEEP_GAMES = 100
+DEFAULT_RECENT_DAYS = 30  # 保留场数之外，最近 30 天的行也一律保留（保证近1月统计准确）
 STATS_FILE = Path("stats") / "games.jsonl"
 
 # 段位场 mode_id（和 main.py 的 RANKED_MODE_IDS 一致：MODE_LABELS 去掉乱斗 13/14）
@@ -524,16 +526,32 @@ def count_periods(
     return out
 
 
-def prune_records(path: Any, keep: int = DEFAULT_KEEP_GAMES) -> int:
-    """每个（账号, 四麻/三麻）各保留最近 keep 场，更旧的行删掉；返回删掉的行数。
+def prune_records(
+    path: Any,
+    keep: int = DEFAULT_KEEP_GAMES,
+    recent_days: int = DEFAULT_RECENT_DAYS,
+    now: Optional[float] = None,
+) -> int:
+    """清理旧记录；返回删掉的行数。
 
-    一局记录里可能坐着多个被监控玩家，所以只删「对所有相关玩家都已过期」的行：
-    只要这一行还有一个座位仍在自己的保留窗口内，整行就留着。
-    ``keep <= 0`` 表示不清理。
+    一行只有在「对所有座位都已过期」时才会删：
+    - 场数：每个（账号, 四麻/三麻）各自数最近 keep 场，这一行仍在这条窗口内就留着；
+    - 时间：最近 ``recent_days`` 天内的行一律留着，保证「近 1 日 / 周 / 月」
+      的统计不会被场数上限截断。
+
+    也就是说：既不在最近 keep 场内、又早于 ``recent_days`` 天的行才删。
+    ``keep <= 0`` 表示完全不清理。
     """
     keep = _as_int(keep)
     if keep <= 0:
         return 0
+    try:
+        recent_days = _as_int(recent_days)
+    except (TypeError, ValueError):
+        recent_days = DEFAULT_RECENT_DAYS
+    if now is None:
+        now = time.time()
+    cutoff = float(now) - recent_days * 86400 if recent_days > 0 else 0.0
     path = Path(str(path))
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
@@ -572,6 +590,10 @@ def prune_records(path: Any, keep: int = DEFAULT_KEEP_GAMES) -> int:
 
     kept: List[str] = []
     for idx, raw, item in entries:
+        ts = _as_int(item.get("time"))
+        if cutoff and ts and ts >= cutoff:  # 最近 30 天内的局：即使超过场数上限也留着
+            kept.append(raw)
+            continue
         sanma = bool(item.get("sanma"))
         alive = False
         for seat in item.get("seats") or []:

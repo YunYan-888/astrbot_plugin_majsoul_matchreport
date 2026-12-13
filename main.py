@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import os
 import re
@@ -81,7 +82,7 @@ STATS_RETAIN_KEY = "stats_retain_games"
 PAIPU_RETAIN_KEY = "paipu_retain_days"
 PAIPU_RETAIN_DAYS = 30        # 与 review/state_monitor.py 的 PAIPU_RETAIN_DAYS 保持一致
 PAIPU_RETAIN_MAX_DAYS = 3650
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 # 群指令默认名（可在「指令设置」页修改）
 DEFAULT_CMD_ADD = "雀魂播报"
 DEFAULT_CMD_REMOVE = "删除播报"
@@ -3358,6 +3359,7 @@ class MajsoulMonitorPlugin(Star):
         path: str,
         path_params: Optional[Dict[str, Any]] = None,
         query: Optional[Dict[str, Any]] = None,
+        body: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Dict[str, Any], str]:
         """用 botpy 的 Route 直接请求 QQ 官方 v2 接口，返回 (响应体, 错误文本)。
 
@@ -3375,6 +3377,8 @@ class MajsoulMonitorPlugin(Star):
         kwargs: Dict[str, Any] = {}
         if query:
             kwargs["params"] = {k: str(v) for k, v in query.items()}
+        if body is not None:
+            kwargs["json"] = body
         try:
             payload = await http.request(route, **kwargs)
         except Exception as exc:  # noqa: BLE001
@@ -3391,9 +3395,10 @@ class MajsoulMonitorPlugin(Star):
         path: str,
         path_params: Optional[Dict[str, Any]] = None,
         query: Optional[Dict[str, Any]] = None,
+        body: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """用 botpy 的 Route 直接请求 QQ 官方 v2 接口，失败/无权限返回空字典。"""
-        payload, _err = await cls._qq_official_request_ex(platform, method, path, path_params, query)
+        payload, _err = await cls._qq_official_request_ex(platform, method, path, path_params, query, body)
         return payload
 
     # 官方接口报错时 botpy 只给 message 文本，这里按关键词区分「没权限」和「机器人已经不在群里」
@@ -6025,7 +6030,7 @@ class MajsoulMonitorPlugin(Star):
         return max(0, min(value, 10000))
 
     def _prune_paipu_stats(self, path: Any) -> None:
-        """每天最多清理一次：每个玩家只留最近 N 场。清理失败不影响播报。"""
+        """每天最多清理一次：既不在最近 N 场内、又早于 30 天的旧行才删。清理失败不影响播报。"""
         today = datetime.now().strftime("%Y-%m-%d")
         if getattr(self, "_stats_prune_day", "") == today:
             return
@@ -6036,7 +6041,7 @@ class MajsoulMonitorPlugin(Star):
 
             removed = prune_records(path, self._stats_retain_games())
             if removed:
-                logger.info(f"[MajsoulMonitor] 战绩清理：删掉 {removed} 行超出保留场数的旧记录")
+                logger.info(f"[MajsoulMonitor] 战绩清理：删掉 {removed} 行过期旧记录")
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[MajsoulMonitor] 清理战绩失败: {exc.__class__.__name__}: {exc}")
 
@@ -6379,11 +6384,16 @@ class MajsoulMonitorPlugin(Star):
                         sent = await self._send_image(extra_image, [gid_s])
                         self._write_query_log(
                             label,
-                            "追加播报",
+                            "追加播报" if sent else "追加播报失败",
                             f"群 {gid_s} | "
                             + (f"牌型图片 {extra_image}" if sent else f"牌型图片发送失败 {extra_image}"),
-                            level="INFO" if sent else "WARN",
+                            level="INFO" if sent else "ERROR",
                         )
+                        if not sent:
+                            logger.error(
+                                f"[MajsoulMonitor] 牌型图片发送失败 {label} 到群 "
+                                f"{self._log_group_names(gid_s)}：{extra_image}"
+                            )
                         await asyncio.sleep(0.3)
                 except Exception as exc:
                     logger.warning(f"[MajsoulMonitor] 追加播报失败 {label} 到群 {self._log_group_names(gid_s)}: {exc}")
@@ -6985,7 +6995,10 @@ class MajsoulMonitorPlugin(Star):
             chain = chain_cls(chain=[component])
             self._mark_plain_chain(chain)
             if not await self._send_chain_once(session, chain):
-                all_ok = False
+                # 图片等富媒体：主动消息被拒（群没开「机器人主动发言」）时同样改走被动回复，
+                # 用 msg_type=7 富媒体消息带上最近一条群消息的 msg_id。
+                if not await self._qq_official_passive_send_media(session, component):
+                    all_ok = False
         return all_ok
 
     async def _qq_official_passive_send(self, session: str, text: str) -> bool:
@@ -7024,6 +7037,124 @@ class MajsoulMonitorPlugin(Star):
             return False
         logger.info(f"[MajsoulMonitor] 主动消息被拒，已改用被动回复发到 {self._log_group_names(gid)}")
         return True
+
+    async def _qq_official_passive_send_media(self, session: str, component: Any) -> bool:
+        """用最近一条群消息的 msg_id 被动回复一张图片（msg_type=7 富媒体）。
+
+        QQ 官方群的「主动消息」要在群设置里开启「机器人主动在群聊内发言」，没开时连文字
+        都会被 40034105 拒绝；被动回复不受这个开关限制，所以主动发图失败后改走这里，
+        顺序是：上传图片拿 file_info -> 用 msg_id 发富媒体消息。
+        """
+        if component.__class__.__name__ != "Image":
+            return False
+        gid = session.rsplit(":", 1)[-1]
+        rec = self._group_last_msg.get(gid) or {}
+        msg_id = str(rec.get("id") or "")
+        if not msg_id:
+            return False
+        if time.time() - float(rec.get("at") or 0) > 55 * 60:
+            return False
+        used = int(rec.get("used") or 0)
+        if used >= 4:
+            return False
+        platform = self._find_platform(platform_id=session.split(":", 1)[0])
+        if platform is None:
+            return False
+        image_b64 = await self._image_component_base64(component)
+        if not image_b64:
+            logger.info("[MajsoulMonitor] 牌型图片转 base64 失败，无法被动回复")
+            return False
+        media = await self._qq_official_upload_image(platform, gid, image_b64)
+        if not media:
+            return False
+        rec["used"] = used + 1
+        self._group_last_msg[gid] = rec
+        payload, err = await self._qq_official_request_ex(
+            platform,
+            "POST",
+            "/v2/groups/{group_openid}/messages",
+            {"group_openid": gid},
+            body={
+                "msg_type": 7,
+                "media": media,
+                "content": None,
+                "msg_id": msg_id,
+                "msg_seq": used + 1,
+                "group_openid": gid,
+            },
+        )
+        if err or not payload:
+            logger.warning(
+                f"[MajsoulMonitor] 被动回复牌型图片到 {self._log_group_names(gid)} 失败: {err or '响应为空'}"
+            )
+            return False
+        logger.info(
+            f"[MajsoulMonitor] 主动消息被拒，已改用被动回复发牌型图片到 {self._log_group_names(gid)}"
+        )
+        return True
+
+    async def _qq_official_upload_image(
+        self, platform: Any, gid: str, image_b64: str
+    ) -> Optional[Dict[str, Any]]:
+        """把 base64 图片上传到 QQ 官方群文件接口，返回 media 字段（含 file_info）。"""
+        payload, err = await self._qq_official_request_ex(
+            platform,
+            "POST",
+            "/v2/groups/{group_openid}/files",
+            {"group_openid": gid},
+            body={
+                "file_type": 1,  # 1 = 图片
+                "file_data": image_b64,
+                "srv_send_msg": False,
+                "group_openid": gid,
+            },
+        )
+        info = str(payload.get("file_info") or "")
+        if not info:
+            logger.warning(
+                f"[MajsoulMonitor] 上传牌型图片到 {self._log_group_names(gid)} 失败: {err or '没有 file_info'}"
+            )
+            return None
+        return {"file_info": info}
+
+    @staticmethod
+    async def _image_component_base64(component: Any) -> Optional[str]:
+        """把图片组件转成 base64；优先用 AstrBot 自带的 convert_to_base64。"""
+        convert = getattr(component, "convert_to_base64", None)
+        if callable(convert):
+            try:
+                data = await convert()
+                if data:
+                    return str(data)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"[MajsoulMonitor] Image.convert_to_base64 失败: {exc}")
+        path = MajsoulMonitorPlugin._image_component_path(component)
+        if not path:
+            return None
+        try:
+            with open(path, "rb") as fp:
+                return base64.b64encode(fp.read()).decode("ascii")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[MajsoulMonitor] 读取牌型图片失败 {path}: {exc}")
+            return None
+
+    @staticmethod
+    def _image_component_path(component: Any) -> str:
+        """从 Image 组件里找本地文件路径（兼容只有 file:// URI 的旧版本）。"""
+        path = str(getattr(component, "path", "") or "").strip()
+        if path and os.path.isfile(path):
+            return path
+        file = str(getattr(component, "file", "") or "").strip()
+        if file.startswith("file://"):
+            parsed = urllib.parse.urlparse(file)
+            path = urllib.parse.unquote(parsed.path or "")
+            if os.name == "nt" and re.match(r"^/[A-Za-z]:", path):
+                path = path[1:]
+            if os.path.isfile(path):
+                return path
+        elif file and os.path.isfile(file):
+            return file
+        return ""
 
     async def _send_chain_once(self, session: str, chain: Any) -> bool:
         logger.info(f"[MajsoulMonitor] Sending to session: {session}")
