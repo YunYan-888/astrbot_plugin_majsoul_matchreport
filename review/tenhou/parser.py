@@ -48,8 +48,19 @@ from .utils import pad_list, relative_seating
 T = TypeVar("T")
 
 
+# 本地 cfg 表尚未收录、但服务端已开放的新房间，显式补名字避免显示成 mode27 / mode28
+_MODE_ROOM_NAME_FALLBACK = {
+    27: "天外有天·四人东",
+    28: "天外有天·四人南",
+}
+
+
 def _mode_room_name(mode_id) -> str:
     """mode_id → 房间名。新玩法的 mode_id 可能不在本地 cfg 表里，缺表时返回兜底名字。"""
+    try:
+        mode_id_int = int(mode_id or 0)
+    except (TypeError, ValueError):
+        mode_id_int = 0
     try:
         entry = cfg["desktop"]["matchmode"]["map_"].get(str(mode_id))
     except Exception:  # noqa: BLE001 - 本地表结构异常也不能让牌谱解析失败
@@ -57,7 +68,7 @@ def _mode_room_name(mode_id) -> str:
     name = ""
     if isinstance(entry, dict):
         name = str(entry.get("room_name_jp") or entry.get("room_name") or "")
-    return name or f"mode{int(mode_id or 0)}"
+    return name or _MODE_ROOM_NAME_FALLBACK.get(mode_id_int, "") or f"mode{mode_id_int}"
 
 
 def _level_full_name(level_id) -> str:
