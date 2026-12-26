@@ -54,8 +54,9 @@ DEFAULT_RECENT_DAYS = 30  # 保留场数之外，最近 30 天的行也一律保
 STATS_FILE = Path("stats") / "games.jsonl"
 
 # 段位场 mode_id（和 main.py 的 RANKED_MODE_IDS 一致：MODE_LABELS 去掉乱斗 13/14）
-FOUR_PLAYER_MODE_IDS = {2, 3, 5, 6, 8, 9, 11, 12, 15, 16, 27, 28}
-THREE_PLAYER_MODE_IDS = {17, 18, 19, 20, 21, 22, 23, 24, 25, 26}
+# 天外有天：四人东/南 501/502，三人东/南 503/504
+FOUR_PLAYER_MODE_IDS = {2, 3, 5, 6, 8, 9, 11, 12, 15, 16, 501, 502}
+THREE_PLAYER_MODE_IDS = {17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 503, 504}
 RANKED_MODE_IDS = FOUR_PLAYER_MODE_IDS | THREE_PLAYER_MODE_IDS
 
 MODE_LABELS = {
@@ -79,8 +80,10 @@ MODE_LABELS = {
     24: "玉之间·三人南",
     25: "王座间·三人东",
     26: "王座间·三人南",
-    27: "天外有天·四人东",
-    28: "天外有天·四人南",
+    501: "天外有天·四人东",
+    502: "天外有天·四人南",
+    503: "天外有天·三人东",
+    504: "天外有天·三人南",
 }
 
 # 每局里按座位累加的计数器（点数类另外存 win_pts / lose_pts）

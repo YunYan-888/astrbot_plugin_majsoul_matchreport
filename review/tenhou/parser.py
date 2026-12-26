@@ -48,10 +48,12 @@ from .utils import pad_list, relative_seating
 T = TypeVar("T")
 
 
-# 本地 cfg 表尚未收录、但服务端已开放的新房间，显式补名字避免显示成 mode27 / mode28
+# 本地 cfg 表尚未收录、但服务端已开放的新房间，显式补名字避免显示成 mode501 / mode502 等
 _MODE_ROOM_NAME_FALLBACK = {
-    27: "天外有天·四人东",
-    28: "天外有天·四人南",
+    501: "天外有天·四人东",
+    502: "天外有天·四人南",
+    503: "天外有天·三人东",
+    504: "天外有天·三人南",
 }
 
 

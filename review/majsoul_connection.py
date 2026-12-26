@@ -19,6 +19,7 @@ from msgspec import ValidationError, convert
 
 from .codec import MajsoulProtoCodec
 from .constants import URL_BASE, USER_AGENT
+from .mr import view_mr_map
 from .lib import lq as liblq
 from .model import (
     MjsLog,
@@ -37,8 +38,8 @@ WS_OPEN_TIMEOUT_SEC = 12
 RPC_TIMEOUT_SEC = 20
 CLIENT_TAG = "cn"
 DEFAULT_CURRENCY_PLATFORMS = [2]
-# 三麻模式：段位要用 level3（三麻段位），四麻模式用 level
-THREE_PLAYER_MODE_IDS = {17, 18, 19, 20, 21, 22, 23, 24, 25, 26}
+# 三麻模式：段位要用 level3（三麻段位），四麻模式用 level；含天外有天三人东/南 503/504
+THREE_PLAYER_MODE_IDS = {17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 503, 504}
 UNITY_WEB_VERSION_RE = re.compile(r"WebGL-release-([0-9]+(?:\.[0-9]+)+)")
 UNITY_PRODUCT_VERSION_RE = re.compile(r"productVersion\s*:\s*[\"']([^\"']+)[\"']")
 ProgressCallback = Callable[[str], Optional[Awaitable[None]]]
@@ -547,9 +548,9 @@ class MajsoulConnection:
     async def fetch_live_games(self, filter_id: int = 216) -> list[dict]:
         """拉观战/直播列表（进行中的对局）。
 
-        客户端的筛选参数是 `filter_id = 200 + mode_id`：
+        常规房间的筛选参数是 `filter_id = 200 + mode_id`：
         208 金东、209 金南、211 玉东、212 玉南、215 王座东、216 王座南，
-        三麻为 221~226。传 0 或其它值服务端会返回 code=8。
+        三麻为 221~226；天外有天由调用方换算成 301~304。传 0 或其它值服务端会返回 code=8。
         """
         res = await self.rpc_call(".lq.Lobby.fetchGameLiveList", {"filter_id": int(filter_id)})
         code = int(getattr(res.error, "code", 0) or 0)
@@ -595,12 +596,21 @@ class MajsoulConnection:
         use_level3 = mode_id in THREE_PLAYER_MODE_IDS
         players = []
         for player in getattr(head, "players", []) or []:
-            level = getattr(player, "level3" if use_level3 else "level", None)
+            level = getattr(player, "level", None)
+            level3 = getattr(player, "level3", None)
+            selected = level3 if use_level3 else level
+            mr_by_mode = view_mr_map(player)
             players.append(
                 {
                     "account_id": int(getattr(player, "account_id", 0) or 0),
                     "nickname": str(getattr(player, "nickname", "") or ""),
-                    "level_id": int(getattr(level, "id", 0) or 0),
+                    "level_id": int(getattr(selected, "id", 0) or 0),
+                    # 观战头部里的段位分仍是魂珠/段位 PT；MR 单独从未知字段 13 解析。
+                    "level_score": int(getattr(selected, "score", 0) or 0),
+                    "level3_id": int(getattr(level3, "id", 0) or 0),
+                    "level3_score": int(getattr(level3, "score", 0) or 0),
+                    "mr4": int(mr_by_mode.get(1, 0) or 0),
+                    "mr3": int(mr_by_mode.get(2, 0) or 0),
                 }
             )
         return {

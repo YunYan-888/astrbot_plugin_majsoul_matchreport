@@ -32,6 +32,21 @@ from astrbot.api.star import Context, Star, StarTools, StarTools
 from .level import MajsoulLevel, level_id_to_display
 
 try:  # 插件内部引用（会被打成包导入时）
+    from .review.mr import (
+        account_mr_map,
+        format_mr_delta,
+        format_mr_value,
+        player_mr_change,
+    )
+except ImportError:  # 直接按目录导入时
+    from review.mr import (
+        account_mr_map,
+        format_mr_delta,
+        format_mr_value,
+        player_mr_change,
+    )
+
+try:  # 插件内部引用（会被打成包导入时）
     from .review.account_ids import (
         decode_account_id,
         encode_account_id,
@@ -152,8 +167,8 @@ FOUR_PLAYER_MODES = {
     "8":  "金之间·四人东",
     "11": "玉之间·四人东",
     "15": "王座间·四人东",
-    "27": "天外有天·四人东",
-    "28": "天外有天·四人南",
+    "501": "天外有天·四人东",
+    "502": "天外有天·四人南",
 }
 # 房间 + 人数/场风 -> 雀魂 mode_id（三人南/东为 17~26、18~25 里的偶数/奇数）
 ROOM_MODE_IDS = {
@@ -167,7 +182,8 @@ ROOM_MODE_IDS = {
     ("金之间", "三人东"): 21, ("金之间", "三人南"): 22,
     ("玉之间", "三人东"): 23, ("玉之间", "三人南"): 24,
     ("王座间", "三人东"): 25, ("王座间", "三人南"): 26,
-    ("天外有天", "四人东"): 27, ("天外有天", "四人南"): 28,
+    ("天外有天", "四人东"): 501, ("天外有天", "四人南"): 502,
+    ("天外有天", "三人东"): 503, ("天外有天", "三人南"): 504,
 }
 MODE_LABELS = {
     2: "铜之间·四人东", 3: "铜之间·四人南",
@@ -180,20 +196,22 @@ MODE_LABELS = {
     21: "金之间·三人东", 22: "金之间·三人南",
     23: "玉之间·三人东", 24: "玉之间·三人南",
     25: "王座间·三人东", 26: "王座间·三人南",
-    27: "天外有天·四人东", 28: "天外有天·四人南",
+    501: "天外有天·四人东", 502: "天外有天·四人南",
+    503: "天外有天·三人东", 504: "天外有天·三人南",
     13: "乱斗之间·四人东", 14: "乱斗之间·四人南",
 }
 # 段位场（铜/银/金/玉/王座）：乱斗 13/14 不算段位场
 RANKED_MODE_IDS = set(MODE_LABELS) - {13, 14}
-# 三麻房间（17~26）；其余（含乱斗/友人戦）按四麻处理
-THREE_PLAYER_MODE_IDS = {17, 18, 19, 20, 21, 22, 23, 24, 25, 26}
-# 东场房间：名字以「东」结尾的（四人东 2/5/8/11/15/27、三人东 17/19/21/23/25、乱斗东 13）
+# 三麻房间（17~26，天外有天三人东/南 503/504）；其余（含乱斗/友人戦）按四麻处理
+THREE_PLAYER_MODE_IDS = {17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 503, 504}
+# 东场房间：名字以「东」结尾的（四人东 2/5/8/11/15/501、三人东 17/19/21/23/25/503、乱斗东 13）
 # 与 review/state_monitor.py 里的 EAST_MODE_IDS 一致，这里从 MODE_LABELS 推导，避免两处写死不同步
 EAST_MODE_IDS = {mode for mode, label in MODE_LABELS.items() if str(label).endswith("东")}
 # 王座间（只有雀圣和魂天能进）：四人东 15 / 四人南 16、三人东 25 / 三人南 26。
 # 这些房间里魂天玩家的段位分叫「魂珠」，播报里用 ❂ 代替 pt
 KONTEN_ROOM_MODE_IDS = {15, 16, 25, 26}
-# 天外有天（四人东 27 / 四人南 28）按 MR 积分结算，不属于上面用「魂珠」显示的集合
+# 天外有天（四人东 501 / 四人南 502、三人东 503 / 三人南 504）按 MR 积分结算，不属于上面用「魂珠」显示的集合
+MR_MODE_IDS = {501, 502, 503, 504}
 # 播报里「近期战绩」只保留同模式最近 10 场
 RECENT_RANK_LIMIT = 10
 
@@ -1965,7 +1983,8 @@ def _paipu_merged_events(raw: Dict, seats_map: Dict[int, str], sanma: bool = Fal
 def _format_pt_delta(delta: int, level_id: int, unit: str = "pt") -> str:
     """段位分变化：魂天内部按 ×100 存（160 就是 1.6），其它段位就是整数分。
 
-    unit 是单位后缀：普通段位是 pt，王座间的魂天是魂珠（❂）。
+    unit 是单位后缀：普通段位是 pt，王座间的魂天是魂珠（❂），天外有天是 MR。
+    MR 是 ×1000 定点数（1516.000 在协议里是 1516000），不设上限。
     """
     try:
         value = int(delta or 0)
@@ -1973,6 +1992,8 @@ def _format_pt_delta(delta: int, level_id: int, unit: str = "pt") -> str:
         return ""
     if not value:
         return ""
+    if unit == "MR":
+        return format_mr_delta(value)
     major = (int(level_id or 0) % 10000) // 100
     if major >= 6:  # 魂天（level.py 里 LEVEL_KONTEN - 1）
         return f"{value / 100:+.1f}{unit}"
@@ -4050,8 +4071,10 @@ class MajsoulMonitorPlugin(Star):
         if mode_id is None:
             return jsonify({"ok": False, "message": f"不支持的筛选: {room} {direction}"})
 
-        # 客户端观战列表的筛选参数 = 200 + mode_id（王座南是 216）
-        filter_id = 200 + mode_id
+        # 客户端观战列表的筛选参数通常 = 200 + mode_id（王座南是 216）；
+        # 天外有天 501~504 用 301~304，统一走换算函数。
+        from review.state_monitor import mode_live_filter_id
+        filter_id = mode_live_filter_id(mode_id)
         include_old = (request.args.get("include_old") or "1").strip() != "0"
         logger.info(
             f"[MajsoulMonitor] live_games 请求: room={room} direction={direction} "
@@ -5609,10 +5632,28 @@ class MajsoulMonitorPlugin(Star):
             if int(getattr(player, "seat", -1)) == seat:
                 return idx
         return 0
+    async def _lookup_account_fresh(self, account_id: int) -> Optional[Dict]:
+        """查询玩家当前账号资料；失败只记 debug，不影响播报。"""
+        if int(account_id or 0) <= 0 or self._monitor is None:
+            return None
+        try:
+            return await asyncio.wait_for(
+                self._monitor.lookup_account(int(account_id)), timeout=8
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(
+                f"[MajsoulMonitor] 查询 {show_uid(account_id)} 的当前段位失败："
+                f"{exc.__class__.__name__}: {exc}"
+            )
+            return None
+
     async def _pt_and_rank_change(
-        self, head, seat: int, account_id: int
+        self,
+        head,
+        seat: int,
+        account_id: int,
     ) -> Tuple[int, str, str, Optional[Dict]]:
-        """算出这局的段位分变化和段位升降。
+        """算出这局的段位分变化和段位升降（天外有天的 MR 不走这个方法）。
 
         返回 (pt 变化, "up"/"down"/"", 新段位名, 查询到的当前段位资料)：
         - 牌谱里同一段位时，用「当前分数 - 牌谱分数」最准（魂天本来就是 ×100 的定点数）；
@@ -5640,29 +5681,16 @@ class MajsoulMonitorPlugin(Star):
                 break
         if before_id <= 0:
             return delta, "", "", None
-        fresh: Optional[Dict] = None
+        fresh = await self._lookup_account_fresh(account_id)
         after_id, after_score = 0, 0
-        if account_id > 0 and self._monitor is not None:
-            try:
-                data = await asyncio.wait_for(
-                    self._monitor.lookup_account(int(account_id)), timeout=8
-                )
-            except Exception as exc:  # noqa: BLE001
-                # 查不到就退回牌谱里的 grading_score，但不能静默
-                logger.debug(
-                    f"[MajsoulMonitor] 查询 {show_uid(account_id)} 的当前段位失败（用牌谱值兜底）："
-                    f"{exc.__class__.__name__}: {exc}"
-                )
-                data = None
-            if data:
-                fresh = data
-                if sanma:
-                    after_id = int(data.get("level3_id") or 0)
-                    after_score = int(data.get("level3_score") or 0)
-                else:
-                    after_id = int(data.get("level_id") or 0)
-                    after_score = int(data.get("level_score") or 0)
-        if after_id > 0 and after_id == before_id and after_score:
+        if fresh:
+            if sanma:
+                after_id = int(fresh.get("level3_id") or 0)
+                after_score = int(fresh.get("level3_score") or 0)
+            else:
+                after_id = int(fresh.get("level_id") or 0)
+                after_score = int(fresh.get("level_score") or 0)
+        if after_id > 0 and after_score and after_id == before_id:
             diff = after_score - before_score
             if diff:
                 delta = diff
@@ -5806,7 +5834,25 @@ class MajsoulMonitorPlugin(Star):
             mode_int = int(mode_raw or 0)
         except (TypeError, ValueError):
             mode_int = 0
+        # 天外有天的牌谱头可能把 mode_id 丢成 0，退回本次监控记录里的实时 mode_id
+        if not mode_int:
+            try:
+                mode_int = int(info.get("mode_id") or 0)
+            except (TypeError, ValueError):
+                mode_int = 0
         sanma = _is_sanma_game(head, mode_int)
+        mr_game = mode_int in MR_MODE_IDS
+        # 天外有天的真正 MR 在牌谱 result.players 的未知字段 7/8（赛前/赛后），
+        # 不是 head.accounts.level.score（那是魂珠/段位 PT）。
+        mr_after_by_seat: Dict[int, int] = {}
+        if mr_game:
+            for player in getattr(getattr(head, "result", None), "players", []) or []:
+                change = player_mr_change(player)
+                if change is None:
+                    continue
+                seat_no = int(getattr(player, "seat", -1))
+                if seat_no >= 0:
+                    mr_after_by_seat[seat_no] = change[1]
         level_by_seat: Dict[int, int] = {}
         score_by_seat: Dict[int, int] = {}
         for acc in accounts:
@@ -5834,7 +5880,17 @@ class MajsoulMonitorPlugin(Star):
                     level_id = head_level_id
                     level_score = score_by_seat.get(seat, 0) or level_score
             level_text = ""
-            if level_id:
+            if mr_game:
+                mr_score = mr_after_by_seat.get(seat)
+                if mr_score is None:
+                    mr_score = item.get("mr")
+                if mr_score is None:
+                    p_entry_mr = p_entry.get("mr3" if sanma else "mr4")
+                    if p_entry_mr:
+                        mr_score = int(p_entry_mr)
+                if mr_score is not None:
+                    level_text = f"MR {format_mr_value(mr_score)}"
+            elif level_id:
                 try:
                     level_text = level_id_to_display(level_id, level_score)
                 except Exception:
@@ -5852,7 +5908,13 @@ class MajsoulMonitorPlugin(Star):
             level_text = ""
             level_id = int(info.get("level_id") or 0)
             level_score = int(info.get("level_score") or 0)
-            if level_id:
+            if mr_game:
+                mr_score = mr_after_by_seat.get(target_seat)
+                if mr_score is None:
+                    mr_score = info.get("mr3" if sanma else "mr4")
+                if mr_score is not None:
+                    level_text = f"MR {format_mr_value(mr_score)}"
+            elif level_id:
                 try:
                     level_text = level_id_to_display(level_id, level_score)
                 except Exception:
@@ -5909,7 +5971,7 @@ class MajsoulMonitorPlugin(Star):
                 is_konten = MajsoulLevel(seat_level).is_konten() if seat_level else False
             except Exception:
                 is_konten = False
-            unit = "❂" if (konten_room and is_konten) else "pt"
+            unit = "MR" if mr_game else ("❂" if (konten_room and is_konten) else "pt")
             pt_text = _format_pt_delta(pt_by_seat.get(seat, 0), seat_level, unit)
             if pt_text:
                 line += " " + pt_text
@@ -6079,6 +6141,9 @@ class MajsoulMonitorPlugin(Star):
         except (TypeError, ValueError):
             head_mode = 0
         head_sanma = _is_sanma_game(head, head_mode)
+        # 天外有天的牌谱头可能把 meta.mode_id 丢成 0，实时记录里的 mode_id 更准
+        effective_mode = head_mode or int(info.get("mode_id") or 0)
+        mr_game = effective_mode in MR_MODE_IDS
         if head_mode and head_mode not in MODE_LABELS and head_mode not in FOUR_PLAYER_MODES:
             # 本地还没有这个玩法的房间名（比如新上线的模式），记一条日志方便补表
             self._write_query_log(
@@ -6154,24 +6219,97 @@ class MajsoulMonitorPlugin(Star):
             )
         save_monitored(self.monitored)
 
-        # 段位分：先取牌谱里每个座位的 grading_score，再逐个玩家补一次真实变化与升降段
+        # 段位分：天外有天的真实 MR 来自牌谱 result.players 的未知字段 7/8
+        # （赛前/赛后，单位 ×1000）；grading_score 对 MR 恒为 0。
         pt_by_seat: Dict[int, int] = {}
-        for player in list(getattr(getattr(head, "result", None), "players", []) or []):
-            seat_no = int(getattr(player, "seat", -1))
-            value = int(getattr(player, "grading_score", 0) or 0)
-            if seat_no >= 0 and value:
-                pt_by_seat[seat_no] = value
+        mr_change_by_seat: Dict[int, Tuple[int, int]] = {}
+        if mr_game:
+            for player in list(getattr(getattr(head, "result", None), "players", []) or []):
+                seat_no = int(getattr(player, "seat", -1))
+                change = player_mr_change(player)
+                if seat_no < 0 or change is None:
+                    continue
+                mr_change_by_seat[seat_no] = change
+                if change[1] != change[0]:
+                    pt_by_seat[seat_no] = change[1] - change[0]
+            if not mr_change_by_seat:
+                # 旧牌谱没有字段 7/8：用观战快照里的赛前 MR + 牌谱头账号的赛后 MR 兜底
+                pre_by_account: Dict[int, Dict[str, Any]] = {}
+                for item in info.get("pre_levels") or []:
+                    if isinstance(item, dict):
+                        aid = int(item.get("account_id") or 0)
+                        if aid:
+                            pre_by_account[aid] = item
+                for acc in list(getattr(head, "accounts", []) or []):
+                    seat_no = int(getattr(acc, "seat", -1))
+                    aid = int(getattr(acc, "account_id", 0) or 0)
+                    pre = pre_by_account.get(aid)
+                    if seat_no < 0 or not pre:
+                        continue
+                    pre_mr = int(pre.get("mr3" if head_sanma else "mr4") or 0)
+                    after_mr = int(
+                        account_mr_map(acc).get(2 if head_sanma else 1, 0) or 0
+                    )
+                    if pre_mr and after_mr:
+                        mr_change_by_seat[seat_no] = (pre_mr, after_mr)
+                        if after_mr != pre_mr:
+                            pt_by_seat[seat_no] = after_mr - pre_mr
+        else:
+            for player in list(getattr(getattr(head, "result", None), "players", []) or []):
+                seat_no = int(getattr(player, "seat", -1))
+                value = int(getattr(player, "grading_score", 0) or 0)
+                if seat_no >= 0 and value:
+                    pt_by_seat[seat_no] = value
+
         for p in players:
-            pt_delta, rank_direction, new_rank_tag, fresh = await self._pt_and_rank_change(
-                head, int(p["seat"]), int(p["account_id"])
-            )
-            p["pt_delta"] = pt_delta
-            p["rank_direction"] = rank_direction
-            p["new_rank_tag"] = new_rank_tag
-            if int(p["seat"]) >= 0 and pt_delta:
-                pt_by_seat[int(p["seat"])] = pt_delta
-            # 段位/段位分以刚查到的为准：否则监控列表和后续播报会一直用加监控时存下的旧值
+            fresh: Optional[Dict] = None
             level_for_display = None
+            if mr_game:
+                seat = int(p["seat"])
+                change = mr_change_by_seat.get(seat)
+                pre_mr = change[0] if change else 0
+                after_mr = change[1] if change else 0
+                if not pre_mr:
+                    # 没有牌谱 7/8 时，先读观战快照/监控列表里保存的赛前 MR
+                    for item in info.get("pre_levels") or []:
+                        if isinstance(item, dict) and int(item.get("account_id") or 0) == int(
+                            p["account_id"]
+                        ):
+                            pre_mr = int(item.get("mr3" if head_sanma else "mr4") or 0)
+                            break
+                    if not pre_mr:
+                        pre_mr = int(
+                            p["entry"].get("mr3" if head_sanma else "mr4") or 0
+                        )
+                fresh = await self._lookup_account_fresh(int(p["account_id"]))
+                if not after_mr and fresh:
+                    after_mr = int(fresh.get("mr3" if head_sanma else "mr4") or 0)
+                if not after_mr:
+                    for acc in list(getattr(head, "accounts", []) or []):
+                        if int(getattr(acc, "account_id", 0) or 0) == int(p["account_id"]):
+                            after_mr = int(
+                                account_mr_map(acc).get(2 if head_sanma else 1, 0) or 0
+                            )
+                            break
+                p["mr"] = after_mr or None
+                delta = after_mr - pre_mr if pre_mr and after_mr else 0
+                p["pt_delta"] = delta
+                p["rank_direction"] = ""
+                p["new_rank_tag"] = ""
+                if seat >= 0 and delta:
+                    pt_by_seat[seat] = delta
+                if after_mr:
+                    p["entry"]["mr3" if head_sanma else "mr4"] = after_mr
+            else:
+                pt_delta, rank_direction, new_rank_tag, fresh = await self._pt_and_rank_change(
+                    head, int(p["seat"]), int(p["account_id"])
+                )
+                p["pt_delta"] = pt_delta
+                p["rank_direction"] = rank_direction
+                p["new_rank_tag"] = new_rank_tag
+                if int(p["seat"]) >= 0 and pt_delta:
+                    pt_by_seat[int(p["seat"])] = pt_delta
+            # 段位/段位分以刚查到的为准：否则监控列表和后续播报会一直用加监控时存下的旧值
             if fresh:
                 entry = p["entry"]
                 new_level_id = int(fresh.get("level_id") or 0)
@@ -6182,16 +6320,23 @@ class MajsoulMonitorPlugin(Star):
                 if new_level3_id:
                     entry["level3_id"] = new_level3_id
                     entry["level3_score"] = int(fresh.get("level3_score") or 0)
+                if not (mr_game and p.get("mr")):
+                    if fresh.get("mr4"):
+                        entry["mr4"] = int(fresh.get("mr4") or 0)
+                    if fresh.get("mr3"):
+                        entry["mr3"] = int(fresh.get("mr3") or 0)
                 if fresh.get("nickname"):
                     entry["nickname"] = str(fresh.get("nickname"))
                 self.monitored[p["key"]] = entry
-                fresh_id = new_level3_id if head_sanma else new_level_id
-                fresh_score = int(
-                    fresh.get("level3_score" if head_sanma else "level_score") or 0
-                )
-                if fresh_id:
-                    level_for_display = (fresh_id, fresh_score)
-            p["level"] = level_for_display
+                if not mr_game:
+                    fresh_id = new_level3_id if head_sanma else new_level_id
+                    fresh_score = int(
+                        fresh.get("level3_score" if head_sanma else "level_score") or 0
+                    )
+                    if fresh_id:
+                        level_for_display = (fresh_id, fresh_score)
+            if not mr_game:
+                p["level"] = level_for_display
         if any(p.get("entry", {}).get("level_id") for p in players):
             save_monitored(self.monitored)
 

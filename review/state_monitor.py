@@ -38,6 +38,7 @@ from .account_ids import (
     to_majsoul,
 )
 from .constants import URL_BASE
+from .mr import account_mr_map
 from .majsoul_connection import (
     THREE_PLAYER_MODE_IDS,
     MajsoulConnection,
@@ -68,15 +69,33 @@ def _perm_day_key(ts: float) -> str:
     dt = datetime.fromtimestamp(ts) - timedelta(hours=PERM_RESET_HOUR, minutes=PERM_RESET_MINUTE)
     return dt.date().isoformat()
 
-# 观战列表 filter_id = 200 + mode_id。
+# 多数观战列表 filter_id = 200 + mode_id；天外有天（mode 501~504）是例外，
+# 服务端用的是 301~304，因此统一走 mode_live_filter_id() 换算。
 # LIVE_MODE_IDS 是全部合法段位场（含铜/银），用来判定「是不是段位场」、显示房间名；
 # 实际轮询只用 SCAN_MODE_IDS：雀魂观战列表里铜/银房间基本没有可拉取的对局，
 # 牌谱屋也只收录金之间以上，扫这两个段位场只会每轮白白多发 8 个请求。
-LIVE_MODE_IDS = (2, 3, 5, 6, 8, 9, 11, 12, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28)
-# 金/玉/王座 × 东/南 × 四麻/三麻 + 天外有天 × 东/南（四麻），共 14 个
-SCAN_MODE_IDS = (8, 9, 11, 12, 15, 16, 21, 22, 23, 24, 25, 26, 27, 28)
-# 东场：四人东 2/5/8/11/15/27，三人东 17/19/21/23/25
-EAST_MODE_IDS = {2, 5, 8, 11, 15, 17, 19, 21, 23, 25, 27}
+LIVE_MODE_IDS = (2, 3, 5, 6, 8, 9, 11, 12, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 501, 502, 503, 504)
+# 金/玉/王座 × 东/南 × 四麻/三麻 + 天外有天 × 东/南 × 四麻/三麻，共 16 个
+SCAN_MODE_IDS = (8, 9, 11, 12, 15, 16, 21, 22, 23, 24, 25, 26, 501, 502, 503, 504)
+# 东场：四人东 2/5/8/11/15/501，三人东 17/19/21/23/25/503
+EAST_MODE_IDS = {2, 5, 8, 11, 15, 17, 19, 21, 23, 25, 501, 503}
+# 天外有天观战列表的 filter_id 与 mode_id 不是 200 的固定偏移。
+LIVE_MODE_FILTER_IDS = {501: 301, 502: 302, 503: 303, 504: 304}
+
+
+def mode_live_filter_id(mode_id: int) -> int:
+    """mode_id -> 观战列表 filter_id。"""
+    mode = int(mode_id or 0)
+    return LIVE_MODE_FILTER_IDS.get(mode, 200 + mode)
+
+
+def live_mode_id_from_filter(filter_id: int) -> int:
+    """观战列表 filter_id -> mode_id（供缓存合并使用）。"""
+    fid = int(filter_id or 0)
+    for mode, mapped_filter in LIVE_MODE_FILTER_IDS.items():
+        if mapped_filter == fid:
+            return mode
+    return fid - 200
 
 LIVE_MODE_NAMES = {
     2: "铜之间·四人东", 3: "铜之间·四人南",
@@ -89,7 +108,8 @@ LIVE_MODE_NAMES = {
     21: "金之间·三人东", 22: "金之间·三人南",
     23: "玉之间·三人东", 24: "玉之间·三人南",
     25: "王座间·三人东", 26: "王座间·三人南",
-    27: "天外有天·四人东", 28: "天外有天·四人南",
+    501: "天外有天·四人东", 502: "天外有天·四人南",
+    503: "天外有天·三人东", 504: "天外有天·三人南",
 }
 # 观战接口每个筛选最多返回 100 局；靠轮询缓存积累「较早」的对局，缓解只能看到一部分的问题
 LIVE_CACHE_RETAIN = 2 * 3600
@@ -1903,6 +1923,7 @@ class AccountGameMonitor:
         contest_uid: str = "",
         room_id: int = 0,
         allow_unknown_mode: bool = False,
+        player_levels: Optional[List[Dict[str, Any]]] = None,
     ) -> bool:
         """记录一局待查牌谱（已播报过返回 False；已在待查列表里的会把新玩家并进去）。"""
         uuid = str(uuid or "")
@@ -1962,6 +1983,11 @@ class AccountGameMonitor:
         # 把这一轮新看到的同桌监控玩家并进去，别直接丢掉 —— 否则同桌的第二个人永远不出现在播报里
         existing = self._pending.get(uuid)
         if existing is not None:
+            # 先前从好友列表发现、当时只有部分玩家段位资料的局，后来从观战列表拿到了
+            # 全桌开局资料就补全，播报时才能算出所有座位的 MR 加减。
+            levels = list(player_levels or [])
+            if levels and len(levels) > len(existing.get("pre_levels") or []):
+                existing["pre_levels"] = levels
             return self._merge_pending_targets(
                 existing,
                 matched_targets,
@@ -1980,6 +2006,8 @@ class AccountGameMonitor:
             "source": via,
             "friend": bool(friend),
             "targets": matched_targets,
+            # 开局时每个座位的段位资料（尤其天外有天的赛前 MR），播报时用来算加减
+            "pre_levels": list(player_levels or []),
             # 非段位场（友人场/比赛场）的标识，播报时用来显示房间性质和按群开关过滤
             "contest_uid": str(contest_uid or ""),
             # 比赛场显示用的 ID（内部 uid 能查到真正的比赛场 ID 就用它）
@@ -2199,6 +2227,18 @@ class AccountGameMonitor:
                 matched_targets.append({"account_id": pid, "nickname": nickname})
             contest_uid = str(game.get("contest_uid") or "")
             room_id = int(game.get("room_id") or 0)
+            player_levels = [
+                {
+                    "account_id": int(p.get("account_id") or 0),
+                    "level_id": int(p.get("level_id") or 0),
+                    "level_score": int(p.get("level_score") or 0),
+                    "level3_id": int(p.get("level3_id") or 0),
+                    "level3_score": int(p.get("level3_score") or 0),
+                    "mr4": int(p.get("mr4") or 0),
+                    "mr3": int(p.get("mr3") or 0),
+                }
+                for p in game.get("players", [])
+            ]
             if self._add_pending(
                 uuid,
                 mode_id,
@@ -2207,6 +2247,7 @@ class AccountGameMonitor:
                 friend=self._any_of_friends(matched_targets),
                 contest_uid=contest_uid,
                 room_id=room_id,
+                player_levels=player_levels,
             ):
                 added = True
 
@@ -2263,11 +2304,11 @@ class AccountGameMonitor:
         )
 
     async def _fetch_all_live_games(self) -> List[Dict[str, Any]]:
-        """按监控范围拉取观战列表（filter_id = 200 + mode_id）。"""
+        """按监控范围拉取观战列表（filter_id 由 mode_live_filter_id 换算）。"""
         if self.conn is None:
             return []
         mode_ids = self._active_live_mode_ids
-        tasks = [self.conn.fetch_live_games(200 + mode_id) for mode_id in mode_ids]
+        tasks = [self.conn.fetch_live_games(mode_live_filter_id(mode_id)) for mode_id in mode_ids]
         results = await asyncio.gather(*tasks, return_exceptions=True)
         games: List[Dict[str, Any]] = []
         errors = []
@@ -3739,7 +3780,7 @@ class AccountGameMonitor:
         return self.connected
 
     async def list_live_games(self, filter_id: int = 216, include_old: bool = True) -> Dict[str, Any]:
-        """进行中的对局列表（观战列表，filter_id = 200 + mode_id）。
+        """进行中的对局列表（观战列表，filter_id 由 mode_live_filter_id 换算）。
 
         服务端每个筛选最多返回 100 局；勾选「包含较早对局」时把缓存文件里的同房间对局
         一起返回，并标记 live=False。
@@ -3749,7 +3790,7 @@ class AccountGameMonitor:
         games = await self.conn.fetch_live_games(filter_id)
         self._remember_live_games(games)
         if include_old:
-            merged = self._merge_live_cache(int(filter_id) - 200, games)
+            merged = self._merge_live_cache(live_mode_id_from_filter(filter_id), games)
         else:
             merged = []
             for game in games:
@@ -3852,6 +3893,7 @@ class AccountGameMonitor:
             return None
         level = getattr(account, "level", None)
         level3 = getattr(account, "level3", None)
+        mr_by_mode = account_mr_map(account)
         return {
             "account_id": real_id,
             "nickname": str(getattr(account, "nickname", "") or ""),
@@ -3859,6 +3901,8 @@ class AccountGameMonitor:
             "level_score": int(getattr(level, "score", 0) or 0),
             "level3_id": int(getattr(level3, "id", 0) or 0),
             "level3_score": int(getattr(level3, "score", 0) or 0),
+            "mr4": int(mr_by_mode.get(1, 0) or 0),
+            "mr3": int(mr_by_mode.get(2, 0) or 0),
         }
 
     async def _search_account_id_in_game(self, nickname: str) -> Optional[int]:
